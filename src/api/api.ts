@@ -50,6 +50,14 @@ export function isApiRejection(error: unknown): error is ApiRequestError {
   return error instanceof ApiRequestError && !error.retryable;
 }
 
+/** An envelope with neither a payload nor an error status. */
+class MissingPayloadError extends Error {
+  constructor() {
+    super('Missing payload in response');
+    this.name = 'MissingPayloadError';
+  }
+}
+
 export default class Api {
   private static readonly MAX_RETRIES = 3;
   private static readonly RETRY_BASE_DELAY_MS = 2000;
@@ -78,11 +86,14 @@ export default class Api {
    * envelopes are retried. An envelope that carries an error status
    * instead of a payload is a rejection: it throws a non-retryable
    * {@link ApiRequestError} right away. An envelope with neither a payload
-   * nor an error status resolves to `null`, as the original JS did.
+   * nor an error status is retried (it can be transient); if every attempt
+   * returns one, it is treated as a rejection too. 3.3.0 already failed on
+   * it, and successful writes in use return a payload, while rejected
+   * batches of items the user doesn't own came back this way (#108, #151).
    *
    * @param rpcid - The RPC method identifier (e.g. `'lcxiM'`, `'EzkLib'`).
    * @param requestData - The payload to send, will be JSON-stringified.
-   * @returns The parsed JSON payload from the `wrb.fr` envelope, or `null`.
+   * @returns The parsed JSON payload from the `wrb.fr` envelope.
    */
   async makeApiRequest(rpcid: string, requestData: unknown): Promise<any> {
     const wrappedData: unknown[][][] = [[[rpcid, JSON.stringify(requestData), null, 'generic']]];
@@ -106,6 +117,7 @@ export default class Api {
     const url = `https://photos.google.com${windowGlobalData.path}data/batchexecute?${paramsString}`;
 
     let lastError: Error | null = null;
+    let lastWasMissingPayload = false;
 
     for (let attempt = 1; attempt <= Api.MAX_RETRIES; attempt++) {
       try {
@@ -155,7 +167,7 @@ export default class Api {
           if (code !== undefined) {
             throw new ApiRequestError(`Google API error ${code} for ${rpcid}`, { rpcid, code, retryable: false });
           }
-          return null;
+          throw new MissingPayloadError();
         }
 
         return JSON.parse(payload);
@@ -165,6 +177,7 @@ export default class Api {
           throw error;
         }
         lastError = error instanceof Error ? error : new Error(String(error));
+        lastWasMissingPayload = error instanceof MissingPayloadError;
         console.error(`Error in ${rpcid} request (attempt ${attempt}/${Api.MAX_RETRIES}):`, lastError.message);
 
         if (attempt < Api.MAX_RETRIES) {
@@ -176,7 +189,9 @@ export default class Api {
 
     throw new ApiRequestError(
       `${rpcid} request failed after ${Api.MAX_RETRIES} attempts: ${lastError?.message ?? 'unknown error'}`,
-      { rpcid, retryable: true }
+      // Every attempt came back without a payload: Google consistently
+      // refuses this request, so let write batches split it like a rejection.
+      { rpcid, retryable: !lastWasMissingPayload }
     );
   }
 

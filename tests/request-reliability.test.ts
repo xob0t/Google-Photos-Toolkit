@@ -86,12 +86,34 @@ describe('Api.makeApiRequest', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('returns null for a null payload with no error code', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(textResponse(batchBody(['wrb.fr', 'StLnCe', null, null, null, null, 'generic'])));
+  it('retries a null payload with no error code, then rejects it (#108, #151)', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockResolvedValue(textResponse(batchBody(['wrb.fr', 'w7TP3c', null, null, null, null, 'generic'])));
     vi.stubGlobal('fetch', fetchMock);
 
-    await expect(new Api().makeApiRequest('StLnCe', [])).resolves.toBeNull();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const request = new Api().makeApiRequest('w7TP3c', []).catch((e: unknown) => e);
+    await vi.runAllTimersAsync();
+    const error = await request;
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(error).toBeInstanceOf(ApiRequestError);
+    expect((error as ApiRequestError).retryable).toBe(false);
+    expect((error as ApiRequestError).message).toContain('Missing payload');
+  });
+
+  it('recovers when a missing payload is transient', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(textResponse(batchBody(['wrb.fr', 'lcxiM', null, null, null, null, 'generic'])))
+      .mockResolvedValueOnce(textResponse(batchBody(['wrb.fr', 'lcxiM', '["ok"]', null, null, null, 'generic'])));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const request = new Api().makeApiRequest('lcxiM', []);
+    await vi.runAllTimersAsync();
+
+    await expect(request).resolves.toEqual(['ok']);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('passes a timeout signal and retries after a timeout', async () => {

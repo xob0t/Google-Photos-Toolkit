@@ -155,6 +155,14 @@ describe('parseSimilaritySettings', () => {
     expect(parseSimilaritySettings(makeFilter({ similarityThreshold: 'abc' })).similarityThreshold).toBe(0.9);
   });
 
+  it('falls back to 0.9 for a malformed number instead of reading its prefix', () => {
+    expect(parseSimilaritySettings(makeFilter({ similarityThreshold: '0junk' })).similarityThreshold).toBe(0.9);
+    expect(parseSimilaritySettings(makeFilter({ similarityThreshold: '0.8x' })).similarityThreshold).toBe(0.9);
+    expect(parseSimilaritySettings(makeFilter({ similarityThreshold: '   ' })).similarityThreshold).toBe(0.9);
+    expect(parseSimilaritySettings(makeFilter({ similarityThreshold: 'Infinity' })).similarityThreshold).toBe(0.9);
+    expect(parseSimilaritySettings(makeFilter({ similarityThreshold: ' 0 ' })).similarityThreshold).toBe(0);
+  });
+
   it('requires a positive image height', () => {
     expect(parseSimilaritySettings(makeFilter({ imageHeight: '0' })).imageHeight).toBe(100);
     expect(parseSimilaritySettings(makeFilter({ imageHeight: '-5' })).imageHeight).toBe(100);
@@ -180,7 +188,14 @@ describe('qualityFilter', () => {
 
   it('filters storage-saver quality', () => {
     const result = qualityFilter(items, makeFilter({ quality: 'storage-saver' }));
-    expect(result).toHaveLength(2); // false and null are both !truthy
+    expect(result).toHaveLength(1);
+    expect(result[0].isOriginalQuality).toBe(false);
+  });
+
+  it('never matches an item with unknown quality', () => {
+    const unknown = [makeItem({ isOriginalQuality: null }), makeItem({})];
+    expect(qualityFilter(unknown, makeFilter({ quality: 'original' }))).toEqual([]);
+    expect(qualityFilter(unknown, makeFilter({ quality: 'storage-saver' }))).toEqual([]);
   });
 
   it('returns all when quality not set', () => {
@@ -206,7 +221,14 @@ describe('spaceFilter', () => {
 
   it('filters non-consuming items', () => {
     const result = spaceFilter(items, makeFilter({ space: 'non-consuming' }));
-    expect(result).toHaveLength(2);
+    expect(result).toHaveLength(1);
+    expect(result[0].takesUpSpace).toBe(false);
+  });
+
+  it('never matches an item with unknown storage use', () => {
+    const unknown = [makeItem({ takesUpSpace: null }), makeItem({})];
+    expect(spaceFilter(unknown, makeFilter({ space: 'consuming' }))).toEqual([]);
+    expect(spaceFilter(unknown, makeFilter({ space: 'non-consuming' }))).toEqual([]);
   });
 });
 

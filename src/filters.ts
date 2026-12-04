@@ -75,8 +75,9 @@ export function durationFilter(mediaItems: MediaItem[], filter: Filter): MediaIt
 export function qualityFilter(mediaItems: MediaItem[], filter: Filter): MediaItem[] {
   log('Filtering by quality');
   let result = mediaItems;
-  if (filter.quality === 'original') result = mediaItems.filter((item) => item.isOriginalQuality);
-  else if (filter.quality === 'storage-saver') result = mediaItems.filter((item) => !item.isOriginalQuality);
+  // An item whose quality is unknown matches neither choice.
+  if (filter.quality === 'original') result = mediaItems.filter((item) => item.isOriginalQuality === true);
+  else if (filter.quality === 'storage-saver') result = mediaItems.filter((item) => item.isOriginalQuality === false);
   log(`Item count after filtering: ${result.length}`);
   return result;
 }
@@ -84,8 +85,9 @@ export function qualityFilter(mediaItems: MediaItem[], filter: Filter): MediaIte
 export function spaceFilter(mediaItems: MediaItem[], filter: Filter): MediaItem[] {
   log('Filtering by space');
   let result = mediaItems;
-  if (filter.space === 'consuming') result = mediaItems.filter((item) => item.takesUpSpace);
-  else if (filter.space === 'non-consuming') result = mediaItems.filter((item) => !item.takesUpSpace);
+  // An item whose storage use is unknown matches neither choice.
+  if (filter.space === 'consuming') result = mediaItems.filter((item) => item.takesUpSpace === true);
+  else if (filter.space === 'non-consuming') result = mediaItems.filter((item) => item.takesUpSpace === false);
   log(`Item count after filtering: ${result.length}`);
   return result;
 }
@@ -579,14 +581,16 @@ export function calculateHashSize(imageHeight: number): number {
 
 /**
  * Reads the similarity settings from the filter. A threshold of 0 is a valid
- * choice (group everything), so only a missing or non-numeric value falls
- * back to the default. The image height must be positive.
+ * choice (group everything), so only a missing, blank or malformed value
+ * (e.g. `0junk`) falls back to the default. The image height must be positive.
  */
 export function parseSimilaritySettings(filter: Filter): { similarityThreshold: number; imageHeight: number } {
-  const threshold = parseFloat(filter.similarityThreshold ?? '');
+  const thresholdText = (filter.similarityThreshold ?? '').trim();
+  // Number() rejects trailing junk that parseFloat would ignore ('0junk' -> 0).
+  const threshold = thresholdText === '' ? NaN : Number(thresholdText);
   const height = parseFloat(filter.imageHeight ?? '');
   return {
-    similarityThreshold: Number.isNaN(threshold) ? 0.9 : threshold,
+    similarityThreshold: Number.isFinite(threshold) ? threshold : 0.9,
     imageHeight: height > 0 ? height : 100,
   };
 }

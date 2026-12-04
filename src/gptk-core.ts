@@ -284,6 +284,19 @@ export default class Core {
     return extendedMediaItems;
   }
 
+  /**
+   * Called when a library page comes back empty. With no page token, the
+   * request was for the first page or for items older than a timestamp, so
+   * an empty answer means there is nothing (older) to read. With a page
+   * token, Google promised more items; reporting what we have as the whole
+   * library would let the action run on part of it, so abort instead.
+   */
+  private static assertNotMidListGap(order: string, requestedPageId: string | null): void {
+    if (requestedPageId) {
+      throw new Error(`Library read by ${order} failed: a page came back empty in the middle of the library`);
+    }
+  }
+
   async getLibraryItemsByTakenDate(filter: Filter): Promise<MediaItem[]> {
     let source: string | undefined;
     if (filter.archived === 'true') {
@@ -306,9 +319,14 @@ export default class Core {
       let nextPageTimestamp: number | null = higherBoundaryDate !== Infinity ? higherBoundaryDate : null;
       do {
         if (!this.isProcessRunning) return mediaItems;
-        const mediaPage: LibraryTimelinePage = await this.api.getItemsByTakenDate(nextPageTimestamp, source ?? null, nextPageId);
+        const requestedPageId: string | null = nextPageId;
+        const mediaPage: LibraryTimelinePage = await this.api.getItemsByTakenDate(nextPageTimestamp, source ?? null, requestedPageId);
         nextPageId = mediaPage?.nextPageId ?? null;
-        if (!mediaPage) { log('Empty page response, skipping', 'error'); continue; }
+        // `continue` here re-requested the same page forever.
+        if (!mediaPage) {
+          Core.assertNotMidListGap('taken date', requestedPageId);
+          break;
+        }
         nextPageTimestamp = mediaPage.lastItemTimestamp - 1;
         if (!mediaPage.items || mediaPage.items.length === 0) continue;
         mediaPage.items = mediaPage.items.filter((item) => item.timestamp >= lowerBoundaryDate && item.timestamp <= higherBoundaryDate);
@@ -320,9 +338,14 @@ export default class Core {
       let nextPageTimestamp: number | null = null;
       do {
         if (!this.isProcessRunning) return mediaItems;
-        const mediaPage: LibraryTimelinePage = await this.api.getItemsByTakenDate(nextPageTimestamp, source ?? null, nextPageId);
+        const requestedPageId: string | null = nextPageId;
+        const mediaPage: LibraryTimelinePage = await this.api.getItemsByTakenDate(nextPageTimestamp, source ?? null, requestedPageId);
         nextPageId = mediaPage?.nextPageId ?? null;
-        if (!mediaPage) { log('Empty page response, skipping', 'error'); continue; }
+        // `continue` here re-requested the same page forever.
+        if (!mediaPage) {
+          Core.assertNotMidListGap('taken date', requestedPageId);
+          break;
+        }
         nextPageTimestamp = mediaPage.lastItemTimestamp - 1;
         if (!mediaPage.items || mediaPage.items.length === 0) continue;
         mediaPage.items = mediaPage.items.filter((item) => item.timestamp < lowerBoundaryDate || item.timestamp > higherBoundaryDate);
@@ -342,9 +365,14 @@ export default class Core {
       let nextPageTimestamp: number | null = null;
       do {
         if (!this.isProcessRunning) return mediaItems;
-        const mediaPage: LibraryTimelinePage = await this.api.getItemsByTakenDate(nextPageTimestamp, source ?? null, nextPageId);
+        const requestedPageId: string | null = nextPageId;
+        const mediaPage: LibraryTimelinePage = await this.api.getItemsByTakenDate(nextPageTimestamp, source ?? null, requestedPageId);
         nextPageId = mediaPage?.nextPageId ?? null;
-        if (!mediaPage) { log('Empty page response, skipping', 'error'); continue; }
+        // `continue` here re-requested the same page forever.
+        if (!mediaPage) {
+          Core.assertNotMidListGap('taken date', requestedPageId);
+          break;
+        }
         nextPageTimestamp = mediaPage.lastItemTimestamp - 1;
         if (!mediaPage.items || mediaPage.items.length === 0) continue;
         log(`Found ${mediaPage.items.length} items`);
@@ -369,9 +397,13 @@ export default class Core {
 
     do {
       if (!this.isProcessRunning) return mediaItems;
-      const mediaPage = await this.api.getItemsByUploadedDate(nextPageId);
+      const requestedPageId = nextPageId;
+      const mediaPage = await this.api.getItemsByUploadedDate(requestedPageId);
       nextPageId = mediaPage?.nextPageId ?? null;
-      if (!mediaPage) { log('Empty page response, skipping', 'error'); continue; }
+      if (!mediaPage) {
+        Core.assertNotMidListGap('upload date', requestedPageId);
+        break;
+      }
       if (!mediaPage.items || mediaPage.items.length === 0) continue;
       const lastTimeStamp = mediaPage.items[mediaPage.items.length - 1].creationTimestamp;
       let filteredPageItems = mediaPage.items;
@@ -479,7 +511,14 @@ export default class Core {
         preserveOrder: Boolean(filter.similarityThreshold ?? filter.sortBySize),
       });
 
-      log(`Task completed in ${timeToHHMMSS(new Date().getTime() - startTime.getTime())}`, 'success');
+      const elapsed = timeToHHMMSS(new Date().getTime() - startTime.getTime());
+      const failedCount = this.apiUtils.failedItems.length;
+      if (failedCount > 0) {
+        log(`${failedCount} items could not be processed. See the errors above; the browser console lists their keys.`, 'error');
+        log(`Task finished with errors in ${elapsed}`, 'error');
+      } else {
+        log(`Task completed in ${elapsed}`, 'success');
+      }
     } catch (error) {
       log((error instanceof Error ? error.stack : String(error)) ?? 'Unknown error', 'error');
     } finally {

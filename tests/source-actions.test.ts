@@ -137,6 +137,23 @@ describe('Core.executeAction source handling', () => {
     expect(received.addToExistingAlbum).toEqual(['b']);
   });
 
+  it('restores nothing when the target album is missing', async () => {
+    const { core, calls } = setup();
+    const error = await core
+      .executeAction({ elementId: 'toExistingAlbum' }, { mediaItems: items, source: 'trash', preserveOrder: false })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(calls).toEqual([]);
+  });
+
+  it('restores nothing for a new album without a name', async () => {
+    const { core, calls } = setup();
+    await core
+      .executeAction({ elementId: 'toNewAlbum' }, { mediaItems: items, source: 'trash', preserveOrder: false })
+      .catch(() => undefined);
+    expect(calls).toEqual([]);
+  });
+
   it('skips the action when no item was unlocked', async () => {
     const { core, utils, calls } = setup();
     utils.removeFromLockedFolder = async (): Promise<void> => {

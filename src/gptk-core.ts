@@ -46,7 +46,7 @@ export default class Core {
       unLock: async (p) => p.apiUtils.removeFromLockedFolder(p.mediaItems),
       lock: async (p) => p.apiUtils.moveToLockedFolder(p.mediaItems),
       toExistingAlbum: async (p) => {
-        if (!p.targetAlbum) throw new Error('No target album specified');
+        if (!p.targetAlbum) throw new Error(Core.actionInputError('toExistingAlbum', p) ?? 'No target album specified');
         await p.apiUtils.addToExistingAlbum(p.mediaItems, p.targetAlbum, p.preserveOrder);
       },
       toNewAlbum: async (p) => {
@@ -112,6 +112,25 @@ export default class Core {
     if (this.activeRunId !== runId) return;
     this.processRunning = false;
     this.activeRunId = null;
+  }
+
+  /**
+   * Returns why `actionId` can't run with these inputs, or null if it can.
+   * Checked before any item is read or changed, so e.g. Trash items are never
+   * restored for an "Add to album" whose target album no longer exists.
+   */
+  static actionInputError(
+    actionId: string,
+    params: { source: Source; targetAlbum?: Album; newTargetAlbumName?: string }
+  ): string | null {
+    if (actionId === 'toExistingAlbum' && !params.targetAlbum) {
+      return 'No target album specified. Refresh the album list and pick the album again.';
+    }
+    if (actionId === 'toNewAlbum' && !params.newTargetAlbumName) return 'No album name specified';
+    if (actionId === 'removeFromAlbum' && params.source !== 'albums') {
+      return 'Remove from album requires the Albums source';
+    }
+    return null;
   }
 
   async getAndFilterMedia(filter: Filter, source: Source): Promise<MediaItem[]> {
@@ -546,6 +565,12 @@ export default class Core {
       return;
     }
 
+    const inputError = Core.actionInputError(action.elementId, { source, targetAlbum, newTargetAlbumName });
+    if (inputError) {
+      log(inputError, 'error');
+      return;
+    }
+
     if (this.isBusy) {
       log(
         this.runInFlight
@@ -634,6 +659,10 @@ export default class Core {
       log(`Unknown action: ${actionId}`, 'error');
       return;
     }
+
+    // Before the prep step: never restore or unlock items for an action that can't run.
+    const inputError = Core.actionInputError(actionId, params);
+    if (inputError) throw new Error(inputError);
 
     let mediaItems = params.mediaItems;
 

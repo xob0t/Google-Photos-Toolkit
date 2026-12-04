@@ -6,6 +6,7 @@ import { updateUI } from './update-state';
 import { disableActionBar } from './utils/disable-action-bar';
 import getFromStorage from '../../utils/getFromStorage';
 import log from './log';
+import { getPrepAction } from '../../source-actions';
 import type { Action, Album, ApiSettings, Filter, Source } from '../../types';
 
 const actions: Action[] = [
@@ -29,7 +30,7 @@ const destructiveActions: Record<string, string> = {
   setDateFromFilename: 'WARNING: This will overwrite the original photo dates. This action cannot be undone!',
 };
 
-function userConfirmation(action: Action, filter: Filter): boolean {
+function userConfirmation(action: Action, filter: Filter, source: Source): boolean {
   function generateWarning(action: Action, filter: Filter): string {
     const filterDescription = generateFilterDescription(filter);
     const sourceLabel = document.querySelector('input[name="source"]:checked+label');
@@ -40,6 +41,11 @@ function userConfirmation(action: Action, filter: Filter): boolean {
     warning.push(`\nSource: ${sourceHuman}`);
     warning.push(`\n${filterDescription}`);
     warning.push(`\nAction: ${actionElement?.title ?? action.elementId}`);
+
+    const prep = getPrepAction(action.elementId, source);
+    if (prep) {
+      warning.push(`\n\nNOTE: All matching items will be ${prep.done} first, then this action is applied.`);
+    }
 
     const destructiveWarning = destructiveActions[action.elementId];
     if (destructiveWarning) {
@@ -86,7 +92,7 @@ async function runAction(actionId: string): Promise<void> {
   const filter = getFormData('.filters-form') as unknown as Filter;
   const apiSettings = getFormData('.settings-form');
 
-  if (!userConfirmation(action, filter)) return;
+  if (!userConfirmation(action, filter, source)) return;
 
   disableActionBar(true);
   const actionEl = document.getElementById(actionId);

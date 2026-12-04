@@ -488,6 +488,12 @@
             align-items: flex-start;
         }
 
+        .source-action-hint {
+            flex-basis: 100%;
+            font-size: 11.5px;
+            color: var(--warning-text);
+        }
+
         .action-group {
             display: flex;
             flex-direction: column;

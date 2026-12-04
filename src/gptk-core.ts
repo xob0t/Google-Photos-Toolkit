@@ -5,11 +5,12 @@ import log from './ui/logic/log';
 import getFromStorage from './utils/getFromStorage';
 import * as filters from './filters';
 import { apiSettingsDefault } from './api/api-utils-default-presets';
+import { getPrepAction } from './source-actions';
 import type { MediaItem, Filter, Source, Action, Album, ApiSettings, LibraryTimelinePage } from './types';
 
 type ActionHandler = (params: ExecuteActionParams & { apiUtils: ApiUtils }) => Promise<void>;
 
-interface ExecuteActionParams {
+export interface ExecuteActionParams {
   mediaItems: MediaItem[];
   source: Source;
   targetAlbum?: Album;
@@ -627,15 +628,40 @@ export default class Core {
     if (!apiUtils.isActive()) return;
     log(`Items to process: ${params.mediaItems.length}`);
 
-    let actionId = action.elementId;
-    if (actionId === 'restoreTrash' || params.source === 'trash') actionId = 'restoreTrash';
-    if (actionId === 'unLock' || params.source === 'lockedFolder') actionId = 'unLock';
-
+    const actionId = action.elementId;
     const handler = this.actionHandlers[actionId];
-    if (handler) {
-      await handler({ ...params, apiUtils });
-    } else {
+    if (!handler) {
       log(`Unknown action: ${actionId}`, 'error');
+      return;
     }
+
+    let mediaItems = params.mediaItems;
+
+    // Trash / Locked Folder items must be moved back into the library before
+    // a state-changing action can apply to them. Read-only actions skip this.
+    const prep = getPrepAction(actionId, params.source);
+    if (prep) {
+      log(`Source requires items to be ${prep.done} before "${actionId}"`);
+      const failedBefore = apiUtils.failedItems.length;
+      const notProcessedBefore = apiUtils.notProcessedItems.length;
+
+      await this.actionHandlers[prep.actionId]({ ...params, apiUtils });
+      // Checks this run, not the shared flag: a newer run must not revive a stopped one.
+      if (!apiUtils.isActive()) return;
+
+      // Restore and unlock record their items by dedupKey. Items that weren't
+      // moved stay in the trash / locked folder; don't apply the action to them.
+      const notMoved = new Set([
+        ...apiUtils.failedItems.slice(failedBefore),
+        ...apiUtils.notProcessedItems.slice(notProcessedBefore),
+      ]);
+      if (notMoved.size > 0) {
+        mediaItems = mediaItems.filter((item) => !notMoved.has(item.dedupKey));
+        log(`${params.mediaItems.length - mediaItems.length} items were not ${prep.done} and are skipped for "${actionId}"`, 'error');
+        if (mediaItems.length === 0) return;
+      }
+    }
+
+    await handler({ ...params, mediaItems, apiUtils });
   }
 }

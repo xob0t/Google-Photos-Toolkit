@@ -1,5 +1,5 @@
 import log from './ui/logic/log';
-import { defer } from './utils/helpers';
+import { defer, allOrFirstError } from './utils/helpers';
 import type { MediaItem, Filter } from './types';
 import type Core from './gptk-core';
 
@@ -26,11 +26,14 @@ export function descriptionFilter(mediaItems: MediaItem[], filter: Filter): Medi
 export function sizeFilter(mediaItems: MediaItem[], filter: Filter): MediaItem[] {
   log('Filtering by size');
   let result = mediaItems;
-  if (parseInt(filter.higherBoundarySize ?? '0') > 0) {
-    result = result.filter((item) => (item.size ?? 0) < parseInt(filter.higherBoundarySize ?? '0'));
+  const maxSize = parseInt(filter.higherBoundarySize ?? '0');
+  const minSize = parseInt(filter.lowerBoundarySize ?? '0');
+  // An item with no known size can't be shown to be below or above a bound, so it never passes one.
+  if (maxSize > 0) {
+    result = result.filter((item) => typeof item.size === 'number' && item.size < maxSize);
   }
-  if (parseInt(filter.lowerBoundarySize ?? '0') > 0) {
-    result = result.filter((item) => (item.size ?? 0) > parseInt(filter.lowerBoundarySize ?? '0'));
+  if (minSize > 0) {
+    result = result.filter((item) => typeof item.size === 'number' && item.size > minSize);
   }
   log(`Item count after filtering: ${result.length}`);
   return result;
@@ -43,10 +46,11 @@ export function resolutionFilter(mediaItems: MediaItem[], filter: Filter): Media
   const maxW = parseInt(filter.maxWidth ?? '0');
   const minH = parseInt(filter.minHeight ?? '0');
   const maxH = parseInt(filter.maxHeight ?? '0');
-  if (minW > 0) result = result.filter((item) => (item.resWidth ?? 0) >= minW);
-  if (maxW > 0) result = result.filter((item) => (item.resWidth ?? 0) <= maxW);
-  if (minH > 0) result = result.filter((item) => (item.resHeight ?? 0) >= minH);
-  if (maxH > 0) result = result.filter((item) => (item.resHeight ?? 0) <= maxH);
+  // Unknown dimensions never pass a bound (the min bounds already rejected them via `?? 0`).
+  if (minW > 0) result = result.filter((item) => typeof item.resWidth === 'number' && item.resWidth >= minW);
+  if (maxW > 0) result = result.filter((item) => typeof item.resWidth === 'number' && item.resWidth <= maxW);
+  if (minH > 0) result = result.filter((item) => typeof item.resHeight === 'number' && item.resHeight >= minH);
+  if (maxH > 0) result = result.filter((item) => typeof item.resHeight === 'number' && item.resHeight <= maxH);
   log(`Item count after filtering: ${result.length}`);
   return result;
 }
@@ -71,8 +75,9 @@ export function durationFilter(mediaItems: MediaItem[], filter: Filter): MediaIt
 export function qualityFilter(mediaItems: MediaItem[], filter: Filter): MediaItem[] {
   log('Filtering by quality');
   let result = mediaItems;
-  if (filter.quality === 'original') result = mediaItems.filter((item) => item.isOriginalQuality);
-  else if (filter.quality === 'storage-saver') result = mediaItems.filter((item) => !item.isOriginalQuality);
+  // An item whose quality is unknown matches neither choice.
+  if (filter.quality === 'original') result = mediaItems.filter((item) => item.isOriginalQuality === true);
+  else if (filter.quality === 'storage-saver') result = mediaItems.filter((item) => item.isOriginalQuality === false);
   log(`Item count after filtering: ${result.length}`);
   return result;
 }
@@ -80,8 +85,9 @@ export function qualityFilter(mediaItems: MediaItem[], filter: Filter): MediaIte
 export function spaceFilter(mediaItems: MediaItem[], filter: Filter): MediaItem[] {
   log('Filtering by space');
   let result = mediaItems;
-  if (filter.space === 'consuming') result = mediaItems.filter((item) => item.takesUpSpace);
-  else if (filter.space === 'non-consuming') result = mediaItems.filter((item) => !item.takesUpSpace);
+  // An item whose storage use is unknown matches neither choice.
+  if (filter.space === 'consuming') result = mediaItems.filter((item) => item.takesUpSpace === true);
+  else if (filter.space === 'non-consuming') result = mediaItems.filter((item) => item.takesUpSpace === false);
   log(`Item count after filtering: ${result.length}`);
   return result;
 }
@@ -223,7 +229,7 @@ async function processBatch<T, R>(
     if (!core.isProcessRunning) return results;
 
     const batch = items.slice(i, i + batchSize);
-    const batchResults = await Promise.all(
+    const batchResults = await allOrFirstError(
       batch.map((item) => {
         if (!core.isProcessRunning) return Promise.resolve(null);
         return processFn(item);
@@ -573,10 +579,25 @@ export function calculateHashSize(imageHeight: number): number {
   return Math.min(32, baseSize);
 }
 
+/**
+ * Reads the similarity settings from the filter. A threshold of 0 is a valid
+ * choice (group everything), so only a missing, blank or malformed value
+ * (e.g. `0junk`) falls back to the default. The image height must be positive.
+ */
+export function parseSimilaritySettings(filter: Filter): { similarityThreshold: number; imageHeight: number } {
+  const thresholdText = (filter.similarityThreshold ?? '').trim();
+  // Number() rejects trailing junk that parseFloat would ignore ('0junk' -> 0).
+  const threshold = thresholdText === '' ? NaN : Number(thresholdText);
+  const height = parseFloat(filter.imageHeight ?? '');
+  return {
+    similarityThreshold: Number.isFinite(threshold) ? threshold : 0.9,
+    imageHeight: height > 0 ? height : 100,
+  };
+}
+
 export async function filterSimilar(core: Core, mediaItems: MediaItem[], filter: Filter): Promise<MediaItem[]> {
   const maxConcurrentFetches = 50;
-  const similarityThreshold = Number(filter.similarityThreshold) || 0.9;
-  const imageHeight = Number(filter.imageHeight) || 100;
+  const { similarityThreshold, imageHeight } = parseSimilaritySettings(filter);
   const hashSize = calculateHashSize(imageHeight);
 
   // Expired or missing thumbs cause HTTP 400 errors that abort the similarity run.

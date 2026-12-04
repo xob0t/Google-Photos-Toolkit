@@ -661,3 +661,19 @@ describe('swbisb — remoteMatchesParse', () => {
     expect(withTs!.dedupKey).toBeTypeOf('string');
   });
 });
+
+describe('EWgK9e bulk media info: explicit null flags (#155 review)', () => {
+  it('keeps null storage and quality flags unknown instead of false', () => {
+    const row = ['key1', [null, null, null, 'a.jpg', null, null, 0, 0, 0, 123, [null, null, null]]];
+    const [info] = parser([row], 'EWgK9e') as { takesUpSpace: boolean | null; isOriginalQuality: boolean | null }[];
+    expect(info.takesUpSpace).toBeNull();
+    expect(info.isOriginalQuality).toBeNull();
+  });
+
+  it('still parses known flags', () => {
+    const row = ['key1', [null, null, null, 'a.jpg', null, null, 0, 0, 0, 123, [0, 456, 2]]];
+    const [info] = parser([row], 'EWgK9e') as { takesUpSpace: boolean | null; isOriginalQuality: boolean | null }[];
+    expect(info.takesUpSpace).toBe(false);
+    expect(info.isOriginalQuality).toBe(true);
+  });
+});

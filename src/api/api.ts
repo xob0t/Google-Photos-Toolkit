@@ -23,9 +23,47 @@ import type {
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+/**
+ * Error thrown by {@link Api.makeApiRequest}.
+ *
+ * `retryable` is false when Google answered with an error status in the
+ * `wrb.fr` envelope (a deterministic rejection, e.g. an item the user does
+ * not own). Retrying those only wastes time; callers that write in batches
+ * use the flag to isolate the rejected items instead.
+ */
+export class ApiRequestError extends Error {
+  readonly rpcid: string;
+  readonly code: number | undefined;
+  readonly retryable: boolean;
+
+  constructor(message: string, options: { rpcid: string; code?: number; retryable: boolean }) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.rpcid = options.rpcid;
+    this.code = options.code;
+    this.retryable = options.retryable;
+  }
+}
+
+/** True for an error Google returned for this request, as opposed to a transport failure. */
+export function isApiRejection(error: unknown): error is ApiRequestError {
+  return error instanceof ApiRequestError && !error.retryable;
+}
+
 export default class Api {
   private static readonly MAX_RETRIES = 3;
   private static readonly RETRY_BASE_DELAY_MS = 2000;
+  private static readonly REQUEST_TIMEOUT_MS = 60_000;
+
+  /**
+   * Reads the status code from a `wrb.fr` error envelope, e.g.
+   * `["wrb.fr","w7TP3c",null,null,null,[3],"generic"]` → `3`.
+   */
+  private static envelopeErrorCode(envelope: unknown[]): number | undefined {
+    const status = envelope[5];
+    const code = Array.isArray(status) ? status[0] : status;
+    return typeof code === 'number' ? code : undefined;
+  }
 
   /**
    * Core RPC request with retry and response validation.
@@ -36,9 +74,15 @@ export default class Api {
    * caused `JSON.parse(undefined)` to throw an opaque SyntaxError.
    * We now validate every step and retry with exponential backoff.
    *
+   * Network errors, timeouts, HTTP errors, empty bodies and missing
+   * envelopes are retried. An envelope that carries an error status
+   * instead of a payload is a rejection: it throws a non-retryable
+   * {@link ApiRequestError} right away. An envelope with neither a payload
+   * nor an error status resolves to `null`, as the original JS did.
+   *
    * @param rpcid - The RPC method identifier (e.g. `'lcxiM'`, `'EzkLib'`).
    * @param requestData - The payload to send, will be JSON-stringified.
-   * @returns The parsed JSON payload from the `wrb.fr` envelope.
+   * @returns The parsed JSON payload from the `wrb.fr` envelope, or `null`.
    */
   async makeApiRequest(rpcid: string, requestData: unknown): Promise<any> {
     const wrappedData: unknown[][][] = [[[rpcid, JSON.stringify(requestData), null, 'generic']]];
@@ -65,20 +109,29 @@ export default class Api {
 
     for (let attempt = 1; attempt <= Api.MAX_RETRIES; attempt++) {
       try {
-        const response = await fetch(url, {
-          headers: {
-            'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
-          },
-          body: requestDataString,
-          method: 'POST',
-          credentials: 'include',
-        });
-
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status} ${response.statusText}`);
+        let response: Response;
+        let responseBody: string;
+        try {
+          response = await fetch(url, {
+            headers: {
+              'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+            },
+            body: requestDataString,
+            method: 'POST',
+            credentials: 'include',
+            signal: AbortSignal.timeout(Api.REQUEST_TIMEOUT_MS),
+          });
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status} ${response.statusText}`);
+          }
+          // The timeout signal also covers reading the body.
+          responseBody = await response.text();
+        } catch (error) {
+          if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+            throw new Error(`Request timed out after ${Api.REQUEST_TIMEOUT_MS / 1000}s`);
+          }
+          throw error;
         }
-
-        const responseBody = await response.text();
 
         if (!responseBody) {
           throw new Error('Empty response body');
@@ -90,14 +143,27 @@ export default class Api {
           throw new Error('No wrb.fr envelope found in response');
         }
 
-        const parsedData = JSON.parse(jsonLines[0]);
+        const envelope = JSON.parse(jsonLines[0])?.[0];
 
-        if (!parsedData?.[0]?.[2]) {
-          throw new Error('Missing payload in parsed response');
+        if (!Array.isArray(envelope)) {
+          throw new Error('Malformed wrb.fr envelope');
         }
 
-        return JSON.parse(parsedData[0][2]);
+        const payload = envelope[2];
+        if (payload === null || payload === undefined || payload === '') {
+          const code = Api.envelopeErrorCode(envelope);
+          if (code !== undefined) {
+            throw new ApiRequestError(`Google API error ${code} for ${rpcid}`, { rpcid, code, retryable: false });
+          }
+          return null;
+        }
+
+        return JSON.parse(payload);
       } catch (error) {
+        if (isApiRejection(error)) {
+          console.error(`Error in ${rpcid} request:`, error.message);
+          throw error;
+        }
         lastError = error instanceof Error ? error : new Error(String(error));
         console.error(`Error in ${rpcid} request (attempt ${attempt}/${Api.MAX_RETRIES}):`, lastError.message);
 
@@ -108,7 +174,10 @@ export default class Api {
       }
     }
 
-    throw lastError ?? new Error(`${rpcid} request failed after ${Api.MAX_RETRIES} attempts`);
+    throw new ApiRequestError(
+      `${rpcid} request failed after ${Api.MAX_RETRIES} attempts: ${lastError?.message ?? 'unknown error'}`,
+      { rpcid, retryable: true }
+    );
   }
 
   async getItemsByTakenDate(
@@ -237,7 +306,7 @@ export default class Api {
     const requestData = [null, 1, dedupKeyArray, 3];
     try {
       const response = await this.makeApiRequest(rpcid, requestData);
-      return response[0];
+      return response?.[0];
     } catch (error) {
       console.error('Error in moveItemsToTrash:', error);
       throw error;
@@ -249,7 +318,7 @@ export default class Api {
     const requestData = [null, 3, dedupKeyArray, 2];
     try {
       const response = await this.makeApiRequest(rpcid, requestData);
-      return response[0];
+      return response?.[0];
     } catch (error) {
       console.error('Error in restoreFromTrash:', error);
       throw error;
@@ -324,7 +393,11 @@ export default class Api {
     const requestData = [albumName, null, 2];
     try {
       const response = await this.makeApiRequest(rpcid, requestData);
-      return response?.[0]?.[0];
+      const albumMediaKey = response?.[0]?.[0];
+      if (typeof albumMediaKey !== 'string' || !albumMediaKey) {
+        throw new Error(`Album "${albumName}" was not created: no album key in the response`);
+      }
+      return albumMediaKey;
     } catch (error) {
       console.error('Error in createAlbum:', error);
       throw error;

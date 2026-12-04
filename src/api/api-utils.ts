@@ -1,4 +1,4 @@
-import Api, { isApiRejection } from './api';
+import Api, { isApiRejection, TaskStoppedError } from './api';
 import log from '../ui/logic/log';
 import splitArrayIntoChunks from '../utils/splitArrayIntoChunks';
 import { apiSettingsDefault } from './api-utils-default-presets';
@@ -10,12 +10,31 @@ import type Core from '../gptk-core';
 
 type ApiMethod = (...args: any[]) => Promise<any>;
 
-/** Per-action counters that let bisection give up when every item is rejected. */
+/**
+ * Counters shared by every chunk of one write operation, so bisection gives
+ * up once for the whole operation when every item is rejected.
+ */
 interface BisectionStats {
   /** Items applied by a request made after splitting a rejected batch. */
   applied: number;
   /** Single items Google rejected. */
   rejected: number;
+  /** Items in rejected batches that were not split because of the cap. */
+  notIsolated: number;
+}
+
+function newBisectionStats(): BisectionStats {
+  return { applied: 0, rejected: 0, notIsolated: 0 };
+}
+
+/** What happened to the items of one write chunk. */
+interface ChunkOutcome<T> {
+  /** Items Google rejected, or that kept failing after retries. */
+  failed: T[];
+  /** Items not applied because the task was stopped first. */
+  notProcessed: T[];
+  /** The first error seen, for the log. */
+  error?: unknown;
 }
 
 function errorMessage(error: unknown): string {
@@ -24,12 +43,26 @@ function errorMessage(error: unknown): string {
 
 /**
  * An empty response to the first page means the list is empty. An empty
- * response to a later page means a page we were promised is missing, so the
- * list would be incomplete.
+ * response to a later page (no page at all, or a page with no items) means a
+ * page we were promised is missing, so the list would be incomplete.
  */
-function assertContinuationPage(page: unknown, requestedPageId: string | null | undefined): void {
-  if (!page && requestedPageId) {
+function assertContinuationPage(page: { items?: unknown[] } | null | undefined, requestedPageId: string | null | undefined): void {
+  if (requestedPageId && !page?.items?.length) {
     throw new Error('A page came back empty in the middle of the list');
+  }
+}
+
+/**
+ * A media-info response must cover every requested key. An item with no
+ * info would keep `takesUpSpace`, `isOriginalQuality` and `size` unset, and
+ * filters would decide about it blind.
+ */
+function assertCoversKeys(info: unknown[], requestedKeys: string[], name: string): void {
+  const returned = new Set(info.map((entry) => (entry as { mediaKey?: unknown } | null)?.mediaKey));
+  const missing = requestedKeys.filter((key) => !returned.has(key));
+  if (missing.length > 0) {
+    console.error(`[GPTK] ${name} returned no info for:`, missing);
+    throw new Error(`${name} returned no info for ${missing.length} of ${requestedKeys.length} items`);
   }
 }
 
@@ -54,11 +87,26 @@ export default class ApiUtils {
    */
   readonly failedItems: unknown[] = [];
 
+  /**
+   * Items a write action did not apply because the task was stopped first
+   * (never sent, or not retried). Reported separately from failedItems.
+   */
+  readonly notProcessedItems: unknown[] = [];
+
+  /** Number of items write actions applied during this task. */
+  appliedCount = 0;
+
+  /** The task run this instance belongs to, see {@link Core.isRunActive}. */
+  private readonly runId: number | undefined;
+
   private static readonly MAX_REJECTIONS_WITHOUT_SUCCESS = 50;
 
-  constructor(core: Core, settings?: ApiSettings) {
-    this.api = new Api();
+  constructor(core: Core, settings?: ApiSettings, runId?: number) {
     this.core = core;
+    this.runId = runId;
+    // A task's requests stop retrying once the task is stopped. The shared
+    // console/UI instance (no runId) keeps the old behavior.
+    this.api = new Api(runId === undefined ? {} : { isTaskActive: () => this.isActive() });
 
     const resolvedSettings = settings ?? apiSettingsDefault;
     this.maxConcurrentSingleApiReq = Math.floor(Number(resolvedSettings.maxConcurrentSingleApiReq));
@@ -66,6 +114,15 @@ export default class ApiUtils {
     this.operationSize = Math.floor(Number(resolvedSettings.operationSize));
     this.lockedFolderOpSize = Math.floor(Number(resolvedSettings.lockedFolderOpSize));
     this.infoSize = Math.floor(Number(resolvedSettings.infoSize));
+  }
+
+  /**
+   * True while the task this instance belongs to may keep sending requests.
+   * An instance made for a task run stops as soon as that run is stopped or
+   * replaced by a newer one, even if the newer one is running.
+   */
+  isActive(): boolean {
+    return this.runId === undefined ? this.core.isProcessRunning : this.core.isRunActive(this.runId);
   }
 
   private downloadTextFile(fileName: string, content: string, type: string): void {
@@ -105,17 +162,21 @@ export default class ApiUtils {
    * Stops scheduling when the task is cancelled. If a worker throws, no new
    * chunks are started, the running ones are awaited, and the first error is
    * rethrown.
+   *
+   * @returns The chunks that were never started because the task was stopped.
    */
-  private async runChunks<T>(chunks: T[][], maxConcurrent: number, worker: (chunk: T[]) => Promise<void>): Promise<void> {
+  private async runChunks<T>(chunks: T[][], maxConcurrent: number, worker: (chunk: T[]) => Promise<void>): Promise<T[][]> {
     const pool = new Set<Promise<void>>();
     let failure: { error: unknown } | undefined;
+    let started = 0;
 
     for (const chunk of chunks) {
-      if (!this.core.isProcessRunning || failure) break;
+      if (!this.isActive() || failure) break;
       while (pool.size >= maxConcurrent) {
         await Promise.race(pool);
       }
-      if (!this.core.isProcessRunning || failure) break;
+      if (!this.isActive() || failure) break;
+      started++;
 
       const promise: Promise<void> = worker(chunk)
         .catch((error: unknown) => {
@@ -128,6 +189,7 @@ export default class ApiUtils {
     }
     await Promise.all(pool);
     if (failure) throw failure.error;
+    return chunks.slice(started);
   }
 
   /**
@@ -140,18 +202,23 @@ export default class ApiUtils {
    * Splitting a batch where every item is rejected costs about two requests
    * per item. When that happens (the target album is gone, say), `stats`
    * stops further splitting once {@link MAX_REJECTIONS_WITHOUT_SUCCESS}
-   * single items were rejected and none got through.
+   * single items were rejected and none got through. `stats` is shared by
+   * the whole operation, so the cap applies once, not once per chunk; after
+   * it, a rejected batch is reported as failed without being split.
    *
-   * @returns The items that could not be applied and the first error seen.
+   * The task is checked before every request, including each half of a
+   * split, so a stopped task sends no more writes. Items it didn't get to
+   * are returned as `notProcessed`; items already applied stay applied.
    */
   private async applyWithBisection<T>(
     apiMethod: ApiMethod,
     chunk: T[],
     args: unknown[],
     results: unknown[],
-    stats: BisectionStats = { applied: 0, rejected: 0 },
+    stats: BisectionStats,
     isSplit = false
-  ): Promise<{ failed: T[]; error?: unknown }> {
+  ): Promise<ChunkOutcome<T>> {
+    if (!this.isActive()) return { failed: [], notProcessed: chunk };
     try {
       const result: unknown = await apiMethod.call(this.api, chunk, ...args);
       // Write RPCs may answer with a null payload on success; only a thrown
@@ -159,21 +226,42 @@ export default class ApiUtils {
       // count them (copyDescriptionFromOther).
       if (Array.isArray(result)) results.push(...result);
       if (isSplit) stats.applied += chunk.length;
-      return { failed: [] };
+      this.appliedCount += chunk.length;
+      return { failed: [], notProcessed: [] };
     } catch (error) {
+      if (error instanceof TaskStoppedError) return { failed: [], notProcessed: chunk };
       if (chunk.length === 1 && isApiRejection(error)) stats.rejected++;
-      const splittingIsHopeless = stats.applied === 0 && stats.rejected >= ApiUtils.MAX_REJECTIONS_WITHOUT_SUCCESS;
-      if (chunk.length === 1 || !isApiRejection(error) || splittingIsHopeless || !this.core.isProcessRunning) {
-        return { failed: chunk, error };
+      if (chunk.length === 1 || !isApiRejection(error)) {
+        return { failed: chunk, notProcessed: [], error };
+      }
+      if (stats.applied === 0 && stats.rejected >= ApiUtils.MAX_REJECTIONS_WITHOUT_SUCCESS) {
+        stats.notIsolated += chunk.length;
+        return { failed: chunk, notProcessed: [], error };
       }
       const middle = Math.ceil(chunk.length / 2);
       const left = await this.applyWithBisection(apiMethod, chunk.slice(0, middle), args, results, stats, true);
       const right = await this.applyWithBisection(apiMethod, chunk.slice(middle), args, results, stats, true);
-      return { failed: [...left.failed, ...right.failed], error: left.error ?? right.error ?? error };
+      return {
+        failed: [...left.failed, ...right.failed],
+        notProcessed: [...left.notProcessed, ...right.notProcessed],
+        error: left.error ?? right.error ?? error,
+      };
     }
   }
 
-  private recordFailures(name: string, chunk: unknown[], failed: unknown[], error: unknown): void {
+  /** Logs once per operation that the rejection cap stopped splitting. */
+  private reportBisectionCap(name: string, stats: BisectionStats): void {
+    if (stats.notIsolated === 0) return;
+    log(
+      `${name}: stopped isolating rejected items after ${ApiUtils.MAX_REJECTIONS_WITHOUT_SUCCESS} consecutive rejections; ` +
+        `${stats.notIsolated} items in rejected batches were not attempted one by one and are counted as failed`,
+      'error'
+    );
+  }
+
+  private recordOutcome(name: string, chunk: unknown[], outcome: ChunkOutcome<unknown>): void {
+    const { failed, notProcessed, error } = outcome;
+    this.notProcessedItems.push(...notProcessed);
     if (failed.length === 0) return;
     this.failedItems.push(...failed);
     const reason = errorMessage(error);
@@ -203,18 +291,20 @@ export default class ApiUtils {
     const chunkedItems = splitArrayIntoChunks(itemsArray, operationSize);
     const maxConcurrentApiReq =
       operationSize === 1 ? this.maxConcurrentSingleApiReq : this.maxConcurrentBatchApiReq;
-    const stats: BisectionStats = { applied: 0, rejected: 0 };
+    const stats = newBisectionStats();
     let processed = 0;
 
-    await this.runChunks(chunkedItems, maxConcurrentApiReq, async (chunk) => {
+    const notStarted = await this.runChunks(chunkedItems, maxConcurrentApiReq, async (chunk) => {
       if (operationSize !== 1) log(`Processing ${chunk.length} items`);
-      const { failed, error } = await this.applyWithBisection(apiMethod, chunk, args, results, stats);
-      this.recordFailures(name, chunk, failed, error);
+      const outcome = await this.applyWithBisection(apiMethod, chunk, args, results, stats);
+      this.recordOutcome(name, chunk, outcome);
       processed += chunk.length;
       if (operationSize === 1 && processed % 100 === 0) {
         log(`Processed ${processed} items`);
       }
     });
+    for (const chunk of notStarted) this.notProcessedItems.push(...chunk);
+    this.reportBisectionCap(name, stats);
     return results;
   }
 
@@ -222,6 +312,8 @@ export default class ApiUtils {
    * Runs a read RPC over `itemsArray` in chunks of `operationSize`.
    * Any failed chunk aborts the whole read: carrying on with part of the
    * data missing would let filters act on items they know nothing about.
+   * A read cut short by Stop throws {@link TaskStoppedError} for the same
+   * reason.
    */
   async fetchWithConcurrency(
     apiMethod: ApiMethod,
@@ -229,11 +321,22 @@ export default class ApiUtils {
     itemsArray: any[],
     ...args: any[]
   ): Promise<any[]> {
+    return await this.fetchChunks(apiMethod, operationSize, itemsArray, args);
+  }
+
+  /** {@link fetchWithConcurrency}, plus an optional check of each chunk's result. */
+  private async fetchChunks(
+    apiMethod: ApiMethod,
+    operationSize: number,
+    itemsArray: any[],
+    args: any[],
+    validate?: (result: unknown[], chunk: any[], name: string) => void
+  ): Promise<any[]> {
     const name = methodName(apiMethod);
     const results: any[] = [];
     const chunkedItems = splitArrayIntoChunks(itemsArray, operationSize);
 
-    await this.runChunks(chunkedItems, this.maxConcurrentBatchApiReq, async (chunk) => {
+    const notStarted = await this.runChunks(chunkedItems, this.maxConcurrentBatchApiReq, async (chunk) => {
       if (operationSize !== 1) log(`Processing ${chunk.length} items`);
       let result: unknown;
       try {
@@ -244,8 +347,12 @@ export default class ApiUtils {
       if (!Array.isArray(result)) {
         throw new Error(`${name} returned no data for a batch of ${chunk.length} items`);
       }
+      validate?.(result, chunk, name);
       results.push(...result);
     });
+    if (notStarted.length > 0) {
+      throw new TaskStoppedError(`${name} was stopped before all items were read`);
+    }
     return results;
   }
 
@@ -261,7 +368,7 @@ export default class ApiUtils {
     const items: T[] = [];
     let nextPageId: string | undefined;
     do {
-      if (!this.core.isProcessRunning) return items;
+      if (!this.isActive()) return items;
       try {
         const page = await apiMethod.call(this.api, ...args, nextPageId);
         assertContinuationPage(page, nextPageId);
@@ -299,7 +406,7 @@ export default class ApiUtils {
     let title: string | undefined;
     let nextPageId: string | null = null;
     do {
-      if (!this.core.isProcessRunning) return { title, items };
+      if (!this.isActive()) return { title, items };
       try {
         const page = await this.api.getAlbumPage(albumMediaKey, nextPageId);
         assertContinuationPage(page, nextPageId);
@@ -465,6 +572,10 @@ export default class ApiUtils {
       const overflowChunks = splitArrayIntoChunks(overflow, ApiUtils.ALBUM_ITEM_LIMIT);
       for (let i = 0; i < overflowChunks.length; i++) {
         const chunk = overflowChunks[i];
+        if (!this.isActive()) {
+          this.notProcessedItems.push(...chunk.map((item) => item.mediaKey));
+          continue;
+        }
         const overflowName = `${targetAlbum.title} (${i + 2})`;
         log(`Creating overflow album "${overflowName}" for ${chunk.length} items`);
         const newAlbumMediaKey = await this.api.createAlbum(overflowName);
@@ -507,6 +618,7 @@ export default class ApiUtils {
       });
       const sortedMediaKeys = sortedAlbumItems.map((item) => item.mediaKey);
       for (const key of sortedMediaKeys.reverse()) {
+        if (!this.isActive()) break;
         await this.api.setAlbumItemOrder(targetAlbum.mediaKey, [key]);
       }
     }
@@ -530,8 +642,7 @@ export default class ApiUtils {
   async getBatchMediaInfoChunked(mediaItems: MediaItem[]): Promise<BulkMediaInfo[]> {
     log("Getting items' media info");
     const mediaKeyArray = mediaItems.map((item) => item.mediaKey);
-    const mediaInfoData = await this.fetchWithConcurrency(this.api.getBatchMediaInfo.bind(this.api), this.infoSize, mediaKeyArray);
-    return mediaInfoData;
+    return await this.fetchChunks(this.api.getBatchMediaInfo.bind(this.api), this.infoSize, mediaKeyArray, [], assertCoversKeys);
   }
 
   private async copyOneDescriptionFromOther(mediaItems: MediaItem[]): Promise<[boolean]> {
@@ -635,21 +746,24 @@ export default class ApiUtils {
 
     const chunks = splitArrayIntoChunks(itemsToUpdate, this.operationSize);
     const setItemsTimestamp = this.api.setItemsTimestamp.bind(this.api);
+    const name = methodName(setItemsTimestamp);
+    // One rejection budget for the whole update, not one per chunk.
+    const stats = newBisectionStats();
     let successCount = 0;
 
     for (const chunk of chunks) {
-      if (!this.core.isProcessRunning) break;
+      // Once the task is stopped, each remaining chunk comes back as not processed.
+      const outcome = await this.applyWithBisection(setItemsTimestamp, chunk, [], [], stats);
+      this.recordOutcome(name, chunk, outcome);
 
-      const { failed, error } = await this.applyWithBisection(setItemsTimestamp, chunk, [], []);
-      this.recordFailures(methodName(setItemsTimestamp), chunk, failed, error);
-
-      const failedSet = new Set(failed);
+      const notApplied = new Set([...outcome.failed, ...outcome.notProcessed]);
       for (const item of chunk) {
-        if (failedSet.has(item)) continue;
+        if (notApplied.has(item)) continue;
         successCount++;
         log(`Set date for "${item.fileName}" to ${item.formattedDate}`);
       }
     }
+    this.reportBisectionCap(name, stats);
 
     log(`Successfully set dates for ${successCount} of ${itemsToUpdate.length} items`);
   }

@@ -1,4 +1,4 @@
-import Api from './api/api';
+import Api, { TaskStoppedError } from './api/api';
 import ApiUtils from './api/api-utils';
 import { timeToHHMMSS, isPatternValid } from './utils/helpers';
 import log from './ui/logic/log';
@@ -7,7 +7,7 @@ import * as filters from './filters';
 import { apiSettingsDefault } from './api/api-utils-default-presets';
 import type { MediaItem, Filter, Source, Action, Album, ApiSettings, LibraryTimelinePage } from './types';
 
-type ActionHandler = (params: ExecuteActionParams) => Promise<void>;
+type ActionHandler = (params: ExecuteActionParams & { apiUtils: ApiUtils }) => Promise<void>;
 
 interface ExecuteActionParams {
   mediaItems: MediaItem[];
@@ -15,46 +15,91 @@ interface ExecuteActionParams {
   targetAlbum?: Album;
   newTargetAlbumName?: string;
   preserveOrder: boolean;
+  /** The ApiUtils of the run doing the action. Defaults to {@link Core.apiUtils}. */
+  apiUtils?: ApiUtils;
 }
 
 export default class Core {
-  isProcessRunning: boolean;
   api: Api;
   apiUtils!: ApiUtils;
+
+  private processRunning = false;
+  /** Incremented by every {@link actionWithFilter} call. */
+  private runCounter = 0;
+  /** The run that owns {@link isProcessRunning}, or null when none does. */
+  private activeRunId: number | null = null;
 
   private actionHandlers: Record<string, ActionHandler>;
 
   constructor() {
-    this.isProcessRunning = false;
     this.api = new Api();
 
     this.actionHandlers = {
-      restoreTrash: async (p) => this.apiUtils.restoreFromTrash(p.mediaItems),
-      unLock: async (p) => this.apiUtils.removeFromLockedFolder(p.mediaItems),
-      lock: async (p) => this.apiUtils.moveToLockedFolder(p.mediaItems),
+      restoreTrash: async (p) => p.apiUtils.restoreFromTrash(p.mediaItems),
+      unLock: async (p) => p.apiUtils.removeFromLockedFolder(p.mediaItems),
+      lock: async (p) => p.apiUtils.moveToLockedFolder(p.mediaItems),
       toExistingAlbum: async (p) => {
         if (!p.targetAlbum) throw new Error('No target album specified');
-        await this.apiUtils.addToExistingAlbum(p.mediaItems, p.targetAlbum, p.preserveOrder);
+        await p.apiUtils.addToExistingAlbum(p.mediaItems, p.targetAlbum, p.preserveOrder);
       },
       toNewAlbum: async (p) => {
         if (!p.newTargetAlbumName) throw new Error('No album name specified');
-        await this.apiUtils.addToNewAlbum(p.mediaItems, p.newTargetAlbumName, p.preserveOrder);
+        await p.apiUtils.addToNewAlbum(p.mediaItems, p.newTargetAlbumName, p.preserveOrder);
       },
-      toTrash: async (p) => this.apiUtils.moveToTrash(p.mediaItems),
+      toTrash: async (p) => p.apiUtils.moveToTrash(p.mediaItems),
       removeFromAlbum: async (p) => {
         if (p.source !== 'albums') {
           throw new Error('Remove from album requires the Albums source');
         }
-        await this.apiUtils.removeFromAlbum(p.mediaItems);
+        await p.apiUtils.removeFromAlbum(p.mediaItems);
       },
-      toArchive: async (p) => this.apiUtils.sendToArchive(p.mediaItems),
-      unArchive: async (p) => this.apiUtils.unArchive(p.mediaItems),
-      toFavorite: async (p) => this.apiUtils.setAsFavorite(p.mediaItems),
-      unFavorite: async (p) => this.apiUtils.unFavorite(p.mediaItems),
-      copyDescFromOther: async (p) => this.apiUtils.copyDescriptionFromOther(p.mediaItems),
-      setDateFromFilename: async (p) => this.apiUtils.setTimestampFromFilename(p.mediaItems),
-      exportMetadata: async (p) => this.apiUtils.exportMetadata(p.mediaItems),
+      toArchive: async (p) => p.apiUtils.sendToArchive(p.mediaItems),
+      unArchive: async (p) => p.apiUtils.unArchive(p.mediaItems),
+      toFavorite: async (p) => p.apiUtils.setAsFavorite(p.mediaItems),
+      unFavorite: async (p) => p.apiUtils.unFavorite(p.mediaItems),
+      copyDescFromOther: async (p) => p.apiUtils.copyDescriptionFromOther(p.mediaItems),
+      setDateFromFilename: async (p) => p.apiUtils.setTimestampFromFilename(p.mediaItems),
+      exportMetadata: async (p) => p.apiUtils.exportMetadata(p.mediaItems),
     };
+  }
+
+  /**
+   * True while a task (or an album refresh) is running. The UI reads it, and
+   * the Stop button sets it to false. Setting it from outside also detaches
+   * the current run, so that run stays stopped even if a new run starts
+   * before it has finished unwinding.
+   */
+  get isProcessRunning(): boolean {
+    return this.processRunning;
+  }
+
+  set isProcessRunning(value: boolean) {
+    this.processRunning = value;
+    this.activeRunId = null;
+  }
+
+  /**
+   * True while run `runId` may keep working: the process is running and no
+   * Stop or newer run has replaced it. A stopped run that is still awaiting
+   * a request checks this, not {@link isProcessRunning}, so it can't pick up
+   * the flag of a run started after it.
+   */
+  isRunActive(runId: number): boolean {
+    return this.processRunning && this.activeRunId === runId;
+  }
+
+  private startRun(): number {
+    const runId = ++this.runCounter;
+    this.processRunning = true;
+    this.activeRunId = runId;
+    return runId;
+  }
+
+  /** Clears the running flag, but only if `runId` still owns it. */
+  private finishRun(runId: number): void {
+    if (this.activeRunId !== runId) return;
+    this.processRunning = false;
+    this.activeRunId = null;
   }
 
   async getAndFilterMedia(filter: Filter, source: Source): Promise<MediaItem[]> {
@@ -285,7 +330,7 @@ export default class Core {
   }
 
   /**
-   * Called when a library page comes back empty. With no page token, the
+   * Called when a library page comes back empty (no page, or no items). With no page token, the
    * request was for the first page or for items older than a timestamp, so
    * an empty answer means there is nothing (older) to read. With a page
    * token, Google promised more items; reporting what we have as the whole
@@ -322,13 +367,13 @@ export default class Core {
         const requestedPageId: string | null = nextPageId;
         const mediaPage: LibraryTimelinePage = await this.api.getItemsByTakenDate(nextPageTimestamp, source ?? null, requestedPageId);
         nextPageId = mediaPage?.nextPageId ?? null;
-        // `continue` here re-requested the same page forever.
-        if (!mediaPage) {
+        // `continue` here re-requested the same page forever. An empty page
+        // answering a timestamp-only request is the end of the timeline.
+        if (!mediaPage?.items?.length) {
           Core.assertNotMidListGap('taken date', requestedPageId);
           break;
         }
         nextPageTimestamp = mediaPage.lastItemTimestamp - 1;
-        if (!mediaPage.items || mediaPage.items.length === 0) continue;
         mediaPage.items = mediaPage.items.filter((item) => item.timestamp >= lowerBoundaryDate && item.timestamp <= higherBoundaryDate);
         if (!mediaPage.items || mediaPage.items.length === 0) continue;
         log(`Found ${mediaPage.items.length} items`);
@@ -341,13 +386,13 @@ export default class Core {
         const requestedPageId: string | null = nextPageId;
         const mediaPage: LibraryTimelinePage = await this.api.getItemsByTakenDate(nextPageTimestamp, source ?? null, requestedPageId);
         nextPageId = mediaPage?.nextPageId ?? null;
-        // `continue` here re-requested the same page forever.
-        if (!mediaPage) {
+        // `continue` here re-requested the same page forever. An empty page
+        // answering a timestamp-only request is the end of the timeline.
+        if (!mediaPage?.items?.length) {
           Core.assertNotMidListGap('taken date', requestedPageId);
           break;
         }
         nextPageTimestamp = mediaPage.lastItemTimestamp - 1;
-        if (!mediaPage.items || mediaPage.items.length === 0) continue;
         mediaPage.items = mediaPage.items.filter((item) => item.timestamp < lowerBoundaryDate || item.timestamp > higherBoundaryDate);
 
         if (nextPageTimestamp > lowerBoundaryDate && nextPageTimestamp < higherBoundaryDate) {
@@ -368,13 +413,13 @@ export default class Core {
         const requestedPageId: string | null = nextPageId;
         const mediaPage: LibraryTimelinePage = await this.api.getItemsByTakenDate(nextPageTimestamp, source ?? null, requestedPageId);
         nextPageId = mediaPage?.nextPageId ?? null;
-        // `continue` here re-requested the same page forever.
-        if (!mediaPage) {
+        // `continue` here re-requested the same page forever. An empty page
+        // answering a timestamp-only request is the end of the timeline.
+        if (!mediaPage?.items?.length) {
           Core.assertNotMidListGap('taken date', requestedPageId);
           break;
         }
         nextPageTimestamp = mediaPage.lastItemTimestamp - 1;
-        if (!mediaPage.items || mediaPage.items.length === 0) continue;
         log(`Found ${mediaPage.items.length} items`);
         mediaItems.push(...mediaPage.items);
       } while (nextPageId);
@@ -400,11 +445,12 @@ export default class Core {
       const requestedPageId = nextPageId;
       const mediaPage = await this.api.getItemsByUploadedDate(requestedPageId);
       nextPageId = mediaPage?.nextPageId ?? null;
-      if (!mediaPage) {
+      // Checked on the raw page, before the date filter below can empty it.
+      if (!mediaPage?.items?.length) {
         Core.assertNotMidListGap('upload date', requestedPageId);
-        break;
+        if (!mediaPage) break;
+        continue;
       }
-      if (!mediaPage.items || mediaPage.items.length === 0) continue;
       const lastTimeStamp = mediaPage.items[mediaPage.items.length - 1].creationTimestamp;
       let filteredPageItems = mediaPage.items;
       if (filter.intervalType === 'include') {
@@ -488,20 +534,26 @@ export default class Core {
       return;
     }
 
-    this.isProcessRunning = true;
+    const runId = this.startRun();
     document.dispatchEvent(new Event('change'));
-    this.apiUtils = new ApiUtils(this, apiSettings ?? apiSettingsDefault);
+    // Kept in a local: a newer run replaces this.apiUtils, and this run's
+    // writes and summary must keep using its own instance.
+    const apiUtils = new ApiUtils(this, apiSettings ?? apiSettingsDefault, runId);
+    this.apiUtils = apiUtils;
 
     try {
       const startTime = new Date();
       const mediaItems = await this.getAndFilterMedia(filter, source);
 
+      if (!this.isRunActive(runId)) {
+        log('Stopped before any items were changed');
+        return;
+      }
+
       if (!mediaItems?.length) {
         log('No items to process');
         return;
       }
-
-      if (!this.isProcessRunning) return;
 
       await this.executeAction(action, {
         mediaItems,
@@ -509,24 +561,38 @@ export default class Core {
         targetAlbum,
         newTargetAlbumName,
         preserveOrder: Boolean(filter.similarityThreshold ?? filter.sortBySize),
+        apiUtils,
       });
 
       const elapsed = timeToHHMMSS(new Date().getTime() - startTime.getTime());
-      const failedCount = this.apiUtils.failedItems.length;
+      const failedCount = apiUtils.failedItems.length;
+      const notProcessedCount = apiUtils.notProcessedItems.length;
       if (failedCount > 0) {
         log(`${failedCount} items could not be processed. See the errors above; the browser console lists their keys.`, 'error');
+      }
+      if (!this.isRunActive(runId) || notProcessedCount > 0) {
+        // Never green: the user stopped the task, so some of it may not have run.
+        const failedPart = failedCount > 0 ? `, ${failedCount} failed` : '';
+        log(`Stopped: ${apiUtils.appliedCount} items applied, ${notProcessedCount} not processed${failedPart} (${elapsed})`, 'error');
+      } else if (failedCount > 0) {
         log(`Task finished with errors in ${elapsed}`, 'error');
       } else {
         log(`Task completed in ${elapsed}`, 'success');
       }
     } catch (error) {
-      log((error instanceof Error ? error.stack : String(error)) ?? 'Unknown error', 'error');
+      if (error instanceof TaskStoppedError) {
+        log(`Stopped: ${error.message}. ${apiUtils.appliedCount} items applied`, 'error');
+      } else {
+        log((error instanceof Error ? error.stack : String(error)) ?? 'Unknown error', 'error');
+      }
     } finally {
-      this.isProcessRunning = false;
+      this.finishRun(runId);
     }
   }
 
   async executeAction(action: Action, params: ExecuteActionParams): Promise<void> {
+    const apiUtils = params.apiUtils ?? this.apiUtils;
+    if (!apiUtils.isActive()) return;
     log(`Items to process: ${params.mediaItems.length}`);
 
     let actionId = action.elementId;
@@ -535,7 +601,7 @@ export default class Core {
 
     const handler = this.actionHandlers[actionId];
     if (handler) {
-      await handler(params);
+      await handler({ ...params, apiUtils });
     } else {
       log(`Unknown action: ${actionId}`, 'error');
     }

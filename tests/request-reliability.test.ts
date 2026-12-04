@@ -7,7 +7,7 @@ vi.mock('../src/windowGlobalData', () => ({ windowGlobalData: { at: 'token', pat
 const logMock = vi.hoisted(() => vi.fn());
 vi.mock('../src/ui/logic/log', () => ({ default: logMock }));
 
-import Api, { ApiRequestError } from '../src/api/api';
+import Api, { ApiRequestError, TaskStoppedError } from '../src/api/api';
 import ApiUtils from '../src/api/api-utils';
 import Core from '../src/gptk-core';
 import type { Action, AlbumItemsPage, ApiSettings, LibraryGenericPage, LibraryTimelinePage, MediaItem } from '../src/types';
@@ -27,6 +27,22 @@ function makeItem(key: string): MediaItem {
 function makeUtils(): ApiUtils {
   const core = { isProcessRunning: true } as unknown as Core;
   return new ApiUtils(core, settings);
+}
+
+/** Lets a test press Stop: `stop()` clears the flag the ApiUtils reads. */
+function makeStoppableUtils(): { utils: ApiUtils; stop: () => void } {
+  const core = { isProcessRunning: true } as unknown as Core;
+  return { utils: new ApiUtils(core, settings), stop: () => (core.isProcessRunning = false) };
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => (resolve = r));
+  return { promise, resolve };
+}
+
+function loggedMessages(): string[] {
+  return logMock.mock.calls.map((call) => String(call[0]));
 }
 
 function rejection(rpcid = 'E1Cajb'): ApiRequestError {
@@ -134,6 +150,42 @@ describe('Api.makeApiRequest', () => {
     expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 
+  it('stays retryable when only some attempts had a missing payload', async () => {
+    vi.useFakeTimers();
+    const missing = textResponse(batchBody(['wrb.fr', 'w7TP3c', null, null, null, null, 'generic']));
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException('The operation timed out.', 'TimeoutError'))
+      .mockResolvedValueOnce(missing)
+      .mockResolvedValueOnce(missing);
+    vi.stubGlobal('fetch', fetchMock);
+
+    const request = new Api().makeApiRequest('w7TP3c', []).catch((e: unknown) => e);
+    await vi.runAllTimersAsync();
+    const error = await request;
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(error).toBeInstanceOf(ApiRequestError);
+    // Not a rejection, so a write batch is not split over a timeout.
+    expect((error as ApiRequestError).retryable).toBe(true);
+  });
+
+  it('does not retry once the task is stopped', async () => {
+    vi.useFakeTimers();
+    let active = true;
+    const fetchMock = vi.fn().mockImplementation(() => {
+      active = false; // Stop pressed while the first attempt was in flight.
+      return Promise.resolve(textResponse('', 503));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const request = new Api({ isTaskActive: () => active }).makeApiRequest('XwAOJf', []).catch((e: unknown) => e);
+    await vi.runAllTimersAsync();
+
+    expect(await request).toBeInstanceOf(TaskStoppedError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it('retries HTTP 5xx and gives up with a retryable error', async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn().mockResolvedValue(textResponse('', 503));
@@ -205,6 +257,15 @@ describe('ApiUtils.getAllItems', () => {
     await expect(utils.getAllMediaInAlbum('ALB')).rejects.toThrow('came back empty');
   });
 
+  it('throws when a later page has an empty item list and no next token', async () => {
+    const utils = makeUtils();
+    vi.spyOn(utils.api, 'getAlbumPage')
+      .mockResolvedValueOnce({ items: [makeItem('a')], nextPageId: 'p2' } as AlbumItemsPage)
+      .mockResolvedValueOnce({ items: [] as MediaItem[] } as AlbumItemsPage);
+
+    await expect(utils.getAllMediaInAlbum('ALB')).rejects.toThrow('came back empty');
+  });
+
   it('treats an empty first page as an empty list', async () => {
     const utils = makeUtils();
     vi.spyOn(utils.api, 'getTrashItems').mockResolvedValueOnce(null as unknown as AlbumItemsPage);
@@ -221,6 +282,17 @@ describe('ApiUtils.getAllItems', () => {
       .mockRejectedValueOnce(new Error('network down'));
 
     await expect(core.excludeAlbumItems([makeItem('a'), makeItem('b')], { albumsExclude: 'ALB' })).rejects.toThrow('network down');
+  });
+
+  it('aborts album exclusion when a continuation page has no items', async () => {
+    const core = new Core();
+    core.isProcessRunning = true;
+    core.apiUtils = new ApiUtils(core, settings);
+    vi.spyOn(core.apiUtils.api, 'getAlbumPage')
+      .mockResolvedValueOnce({ items: [makeItem('a')], nextPageId: 'p2' } as AlbumItemsPage)
+      .mockResolvedValueOnce({ items: [] as MediaItem[] } as AlbumItemsPage);
+
+    await expect(core.excludeAlbumItems([makeItem('a'), makeItem('b')], { albumsExclude: 'ALB' })).rejects.toThrow('came back empty');
   });
 });
 
@@ -279,6 +351,54 @@ describe('ApiUtils.executeWithConcurrency (writes)', () => {
     expect(trash.mock.calls.length).toBeLessThan(150);
   });
 
+  it('sends no more writes after Stop during splitting and keeps what was applied', async () => {
+    const { utils, stop } = makeStoppableUtils();
+    const trash = vi.spyOn(utils.api, 'moveItemsToTrash').mockImplementation((keys: string[]) => {
+      if (keys.length === 4) return Promise.reject(rejection('XwAOJf'));
+      stop(); // Stop pressed while the left half was in flight.
+      return Promise.resolve(null);
+    });
+
+    await utils.moveToTrash(['a', 'b', 'c', 'd'].map(makeItem));
+
+    // The whole batch, then the left half. The right half is never sent.
+    expect(trash.mock.calls.map((call) => call[0])).toEqual([['a', 'b', 'c', 'd'], ['a', 'b']]);
+    expect(utils.appliedCount).toBe(2);
+    expect(utils.notProcessedItems).toEqual(['c', 'd']);
+    expect(utils.failedItems).toEqual([]);
+  });
+
+  it('reports chunks that never started after Stop as not processed', async () => {
+    const { utils, stop } = makeStoppableUtils();
+    utils.maxConcurrentBatchApiReq = 1;
+    vi.spyOn(utils.api, 'setArchive').mockImplementation(() => {
+      stop();
+      return Promise.resolve(null);
+    });
+
+    await utils.sendToArchive(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'].map(makeItem));
+
+    expect(utils.appliedCount).toBe(4);
+    expect(utils.notProcessedItems).toEqual(['e', 'f', 'g', 'h', 'i']);
+  });
+
+  it('shares one rejection budget across the chunks of a timestamp update', async () => {
+    const utils = makeUtils();
+    const keys = Array.from({ length: 200 }, (_, i) => `k${i}`);
+    vi.spyOn(utils.api, 'getBatchMediaInfo').mockImplementation((chunk: string[]) =>
+      Promise.resolve(chunk.map((mediaKey) => ({ mediaKey, fileName: 'IMG_20230515_143022.jpg' })) as never)
+    );
+    const setTimestamp = vi.spyOn(utils.api, 'setItemsTimestamp').mockRejectedValue(rejection('DaSgWe'));
+
+    await utils.setTimestampFromFilename(keys.map(makeItem));
+
+    expect(utils.failedItems).toHaveLength(200);
+    // 50 chunks of 4. A fresh budget per chunk never reaches the cap and
+    // splits every chunk fully: 7 requests each, 350 in total.
+    expect(setTimestamp.mock.calls.length).toBeLessThan(150);
+    expect(loggedMessages().some((m) => m.includes('stopped isolating rejected items after 50 consecutive rejections'))).toBe(true);
+  });
+
   it('logs the method name without the "bound " prefix', async () => {
     const utils = makeUtils();
     vi.spyOn(utils.api, 'setFavorite').mockRejectedValue(rejection('Ftfh0'));
@@ -306,6 +426,23 @@ describe('ApiUtils.getBatchMediaInfoChunked (reads)', () => {
     );
     // A read is never bisected.
     expect(info).toHaveBeenCalledTimes(2);
+  });
+
+  it('aborts when a chunk is missing info for one of its items', async () => {
+    const utils = makeUtils();
+    vi.spyOn(utils.api, 'getBatchMediaInfo').mockResolvedValue([{ mediaKey: 'a', takesUpSpace: true }] as never);
+
+    await expect(utils.getBatchMediaInfoChunked(['a', 'b'].map(makeItem))).rejects.toThrow(
+      'getBatchMediaInfo returned no info for 1 of 2 items'
+    );
+  });
+
+  it('aborts the space filter when media info is partial', async () => {
+    const core = runningCore();
+    core.apiUtils = new ApiUtils(core, settings);
+    vi.spyOn(core.apiUtils.api, 'getBatchMediaInfo').mockResolvedValue([{ mediaKey: 'a', takesUpSpace: true }] as never);
+
+    await expect(core.applyFilters(['a', 'b'].map(makeItem), { space: 'non-consuming' }, 'library')).rejects.toThrow('returned no info');
   });
 
   it('aborts when a chunk returns no data', async () => {
@@ -366,6 +503,34 @@ describe('Core.getLibraryItemsByTakenDate', () => {
 
     await expect(core.getLibraryItemsByTakenDate({})).rejects.toThrow('came back empty');
   });
+
+  it.each([
+    ['all items', {}],
+    ['"include" interval', { intervalType: 'include', higherBoundaryDate: '2030-01-01' }],
+    ['"exclude" interval', { intervalType: 'exclude', lowerBoundaryDate: '1970-01-01T00:00:01Z', higherBoundaryDate: '1970-01-01T00:00:02Z' }],
+  ] as const)('throws when a page requested by page token has no items (%s)', async (_name, filter) => {
+    const core = runningCore();
+    vi.spyOn(core.api, 'getItemsByTakenDate')
+      .mockResolvedValueOnce(timelinePage(['a'], 5000, 'p2'))
+      .mockResolvedValue(timelinePage([], NaN));
+
+    await expect(core.getLibraryItemsByTakenDate({ ...filter })).rejects.toThrow('came back empty');
+  });
+
+  it('ends normally when a timestamp-only page has no items (end of the timeline)', async () => {
+    const core = runningCore();
+    const get = vi
+      .spyOn(core.api, 'getItemsByTakenDate')
+      .mockResolvedValueOnce(timelinePage(['a'], 5000))
+      .mockResolvedValue(timelinePage([], NaN));
+
+    const items = await core.getLibraryItemsByTakenDate({ intervalType: 'include', higherBoundaryDate: '2030-01-01' });
+
+    expect(items.map((i) => i.mediaKey)).toEqual(['a']);
+    expect(get).toHaveBeenCalledTimes(2);
+    // The second request paged by timestamp, without a token.
+    expect(get.mock.calls[1][2]).toBeNull();
+  });
 });
 
 describe('Core.getLibraryItemsByUploadDate', () => {
@@ -383,6 +548,22 @@ describe('Core.getLibraryItemsByUploadDate', () => {
   it('returns an empty list when the first page is empty', async () => {
     const core = runningCore();
     vi.spyOn(core.api, 'getItemsByUploadedDate').mockResolvedValue(null as unknown as LibraryGenericPage);
+
+    await expect(core.getLibraryItemsByUploadDate({ dateType: 'uploaded' })).resolves.toEqual([]);
+  });
+
+  it('throws when a later page has an empty item list and no next token', async () => {
+    const core = runningCore();
+    vi.spyOn(core.api, 'getItemsByUploadedDate')
+      .mockResolvedValueOnce({ items: [makeItem('a')], nextPageId: 'p2' } as LibraryGenericPage)
+      .mockResolvedValue({ items: [] as MediaItem[] } as LibraryGenericPage);
+
+    await expect(core.getLibraryItemsByUploadDate({ dateType: 'uploaded' })).rejects.toThrow('came back empty');
+  });
+
+  it('returns an empty list when the first page has no items', async () => {
+    const core = runningCore();
+    vi.spyOn(core.api, 'getItemsByUploadedDate').mockResolvedValue({ items: [] as MediaItem[] } as LibraryGenericPage);
 
     await expect(core.getLibraryItemsByUploadDate({ dateType: 'uploaded' })).resolves.toEqual([]);
   });
@@ -410,6 +591,78 @@ describe('Core.actionWithFilter', () => {
     expect(calls).toContainEqual(['1 items could not be processed. See the errors above; the browser console lists their keys.', 'error']);
     expect(calls.some(([message, type]) => message.startsWith('Task finished with errors') && type === 'error')).toBe(true);
     expect(calls.some(([message]) => message.startsWith('Task completed'))).toBe(false);
+  });
+
+  it('reports a run stopped during splitting as stopped, never "Task completed"', async () => {
+    const core = new Core();
+    vi.spyOn(core, 'getAndFilterMedia').mockResolvedValue(['a', 'b', 'c', 'd'].map(makeItem));
+    const archive = vi.spyOn(Api.prototype, 'setArchive').mockImplementation((keys: string[]) => {
+      if (keys.length === 4) return Promise.reject(rejection('w7TP3c'));
+      core.isProcessRunning = false; // Stop button
+      return Promise.resolve(null);
+    });
+
+    await core.actionWithFilter(archiveAction, {}, 'library', undefined, undefined, settings);
+
+    expect(archive).toHaveBeenCalledTimes(2);
+    const calls = logMock.mock.calls.map((call) => [String(call[0]), call[1]]);
+    expect(calls.some(([message, type]) => message.startsWith('Stopped: 2 items applied, 2 not processed') && type === 'error')).toBe(true);
+    expect(calls.some(([message]) => message.startsWith('Task completed'))).toBe(false);
+  });
+
+  it('keeps a stopped run stopped after a new run starts', async () => {
+    const core = new Core();
+    const readA = deferred<MediaItem[]>();
+    const readB = deferred<MediaItem[]>();
+    vi.spyOn(core, 'getAndFilterMedia').mockReturnValueOnce(readA.promise).mockReturnValueOnce(readB.promise);
+    const archive = vi.spyOn(Api.prototype, 'setArchive').mockResolvedValue(null);
+
+    const runA = core.actionWithFilter(archiveAction, {}, 'library', undefined, undefined, settings);
+    core.isProcessRunning = false; // Stop A while it is still reading
+    const runB = core.actionWithFilter(archiveAction, {}, 'library', undefined, undefined, settings);
+    expect(core.isProcessRunning).toBe(true);
+
+    readA.resolve(['a1', 'a2'].map(makeItem));
+    await runA;
+
+    expect(archive).not.toHaveBeenCalled();
+    // A's finally must not clear B's flag.
+    expect(core.isProcessRunning).toBe(true);
+
+    readB.resolve([makeItem('b1')]);
+    await runB;
+
+    expect(archive.mock.calls.map((call) => call[0])).toEqual([['b1']]);
+    expect(core.isProcessRunning).toBe(false);
+  });
+
+  it('sends no more writes from a stopped run once a new run has started', async () => {
+    const core = new Core();
+    const firstWrite = deferred<null>();
+    const readB = deferred<MediaItem[]>();
+    vi.spyOn(core, 'getAndFilterMedia')
+      .mockResolvedValueOnce(['a1', 'a2', 'a3', 'a4', 'a5'].map(makeItem))
+      .mockReturnValueOnce(readB.promise);
+    const archive = vi
+      .spyOn(Api.prototype, 'setArchive')
+      .mockReturnValueOnce(firstWrite.promise)
+      .mockResolvedValue(null);
+    const oneAtATime: ApiSettings = { ...settings, maxConcurrentBatchApiReq: 1 };
+
+    const runA = core.actionWithFilter(archiveAction, {}, 'library', undefined, undefined, oneAtATime);
+    await vi.waitFor(() => expect(archive).toHaveBeenCalledTimes(1));
+    core.isProcessRunning = false; // Stop A during its first write
+    const runB = core.actionWithFilter(archiveAction, {}, 'library', undefined, undefined, oneAtATime);
+
+    firstWrite.resolve(null);
+    await runA;
+
+    // A's second chunk (a5) is not sent, although B has set the running flag again.
+    expect(archive.mock.calls.map((call) => call[0])).toEqual([['a1', 'a2', 'a3', 'a4']]);
+    expect(loggedMessages().some((m) => m.startsWith('Stopped: 4 items applied, 1 not processed'))).toBe(true);
+
+    readB.resolve([]);
+    await runB;
   });
 
   it('logs "Task completed" when every item was applied', async () => {

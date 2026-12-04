@@ -50,6 +50,18 @@ export function isApiRejection(error: unknown): error is ApiRequestError {
   return error instanceof ApiRequestError && !error.retryable;
 }
 
+/**
+ * Thrown instead of retrying a request when the task that sent it was
+ * stopped. The request may or may not have reached Google on an earlier
+ * attempt, so its items are reported as not processed.
+ */
+export class TaskStoppedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TaskStoppedError';
+  }
+}
+
 /** An envelope with neither a payload nor an error status. */
 class MissingPayloadError extends Error {
   constructor() {
@@ -62,6 +74,17 @@ export default class Api {
   private static readonly MAX_RETRIES = 3;
   private static readonly RETRY_BASE_DELAY_MS = 2000;
   private static readonly REQUEST_TIMEOUT_MS = 60_000;
+
+  /**
+   * Returns false once the task that owns this Api has been stopped. Checked
+   * before every retry, so a stopped task doesn't send the request again.
+   * Without it (the console `gptkApi`), requests always retry.
+   */
+  private readonly isTaskActive: () => boolean;
+
+  constructor(options: { isTaskActive?: () => boolean } = {}) {
+    this.isTaskActive = options.isTaskActive ?? (() => true);
+  }
 
   /**
    * Reads the status code from a `wrb.fr` error envelope, e.g.
@@ -87,7 +110,8 @@ export default class Api {
    * instead of a payload is a rejection: it throws a non-retryable
    * {@link ApiRequestError} right away. An envelope with neither a payload
    * nor an error status is retried (it can be transient); if every attempt
-   * returns one, it is treated as a rejection too. 3.3.0 already failed on
+   * returns one, it is treated as a rejection too; a mix of missing
+   * payloads and transport failures stays retryable. 3.3.0 already failed on
    * it, and successful writes in use return a payload, while rejected
    * batches of items the user doesn't own came back this way (#108, #151).
    *
@@ -117,9 +141,12 @@ export default class Api {
     const url = `https://photos.google.com${windowGlobalData.path}data/batchexecute?${paramsString}`;
 
     let lastError: Error | null = null;
-    let lastWasMissingPayload = false;
+    let missingPayloadAttempts = 0;
 
     for (let attempt = 1; attempt <= Api.MAX_RETRIES; attempt++) {
+      if (attempt > 1 && !this.isTaskActive()) {
+        throw new TaskStoppedError(`${rpcid} was not retried because the task was stopped`);
+      }
       try {
         let response: Response;
         let responseBody: string;
@@ -177,7 +204,7 @@ export default class Api {
           throw error;
         }
         lastError = error instanceof Error ? error : new Error(String(error));
-        lastWasMissingPayload = error instanceof MissingPayloadError;
+        if (error instanceof MissingPayloadError) missingPayloadAttempts++;
         console.error(`Error in ${rpcid} request (attempt ${attempt}/${Api.MAX_RETRIES}):`, lastError.message);
 
         if (attempt < Api.MAX_RETRIES) {
@@ -191,7 +218,8 @@ export default class Api {
       `${rpcid} request failed after ${Api.MAX_RETRIES} attempts: ${lastError?.message ?? 'unknown error'}`,
       // Every attempt came back without a payload: Google consistently
       // refuses this request, so let write batches split it like a rejection.
-      { rpcid, retryable: !lastWasMissingPayload }
+      // If any attempt failed some other way, it may be transient: keep it retryable.
+      { rpcid, retryable: missingPayloadAttempts < Api.MAX_RETRIES }
     );
   }
 

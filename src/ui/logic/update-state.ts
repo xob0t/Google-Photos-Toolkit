@@ -2,7 +2,8 @@ import { generateFilterDescription } from './filter-description-gen';
 import getFormData from './utils/getFormData';
 import { disableActionBar } from './utils/disable-action-bar';
 import { core } from '../../globals';
-import type { Filter } from '../../types';
+import { getSourceActionHint } from '../../source-actions';
+import type { Filter, Source } from '../../types';
 
 export function updateUI(): void {
   function toggleVisibility(element: HTMLElement, toggle: boolean): void {
@@ -57,6 +58,14 @@ export function updateUI(): void {
     setDisabled('lock', isActiveTab('lockedFolder'));
     setDisabled('unLock', !isActiveTab('lockedFolder'));
     setDisabled('copyDescFromOther', isActiveTab('trash'));
+
+    const hintEl = document.querySelector<HTMLElement>('.source-action-hint');
+    if (hintEl) {
+      const activeSource = document.querySelector('input[name="source"]:checked')?.id as Source | undefined;
+      const hint = activeSource ? getSourceActionHint(activeSource) : undefined;
+      hintEl.textContent = hint ?? '';
+      hintEl.hidden = !hint;
+    }
 
     // Soft-disabled (not the `disabled` attribute) so the hint tooltip still
     // shows on hover — browsers suppress title tooltips on disabled buttons.

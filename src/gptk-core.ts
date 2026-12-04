@@ -5,11 +5,12 @@ import log from './ui/logic/log';
 import getFromStorage from './utils/getFromStorage';
 import * as filters from './filters';
 import { apiSettingsDefault } from './api/api-utils-default-presets';
+import { getPrepAction } from './source-actions';
 import type { MediaItem, Filter, Source, Action, Album, ApiSettings, LibraryTimelinePage } from './types';
 
 type ActionHandler = (params: ExecuteActionParams & { apiUtils: ApiUtils }) => Promise<void>;
 
-interface ExecuteActionParams {
+export interface ExecuteActionParams {
   mediaItems: MediaItem[];
   source: Source;
   targetAlbum?: Album;
@@ -45,7 +46,7 @@ export default class Core {
       unLock: async (p) => p.apiUtils.removeFromLockedFolder(p.mediaItems),
       lock: async (p) => p.apiUtils.moveToLockedFolder(p.mediaItems),
       toExistingAlbum: async (p) => {
-        if (!p.targetAlbum) throw new Error('No target album specified');
+        if (!p.targetAlbum) throw new Error(Core.actionInputError('toExistingAlbum', p) ?? 'No target album specified');
         await p.apiUtils.addToExistingAlbum(p.mediaItems, p.targetAlbum, p.preserveOrder);
       },
       toNewAlbum: async (p) => {
@@ -111,6 +112,25 @@ export default class Core {
     if (this.activeRunId !== runId) return;
     this.processRunning = false;
     this.activeRunId = null;
+  }
+
+  /**
+   * Returns why `actionId` can't run with these inputs, or null if it can.
+   * Checked before any item is read or changed, so e.g. Trash items are never
+   * restored for an "Add to album" whose target album no longer exists.
+   */
+  static actionInputError(
+    actionId: string,
+    params: { source: Source; targetAlbum?: Album; newTargetAlbumName?: string }
+  ): string | null {
+    if (actionId === 'toExistingAlbum' && !params.targetAlbum) {
+      return 'No target album specified. Refresh the album list and pick the album again.';
+    }
+    if (actionId === 'toNewAlbum' && !params.newTargetAlbumName) return 'No album name specified';
+    if (actionId === 'removeFromAlbum' && params.source !== 'albums') {
+      return 'Remove from album requires the Albums source';
+    }
+    return null;
   }
 
   async getAndFilterMedia(filter: Filter, source: Source): Promise<MediaItem[]> {
@@ -545,6 +565,12 @@ export default class Core {
       return;
     }
 
+    const inputError = Core.actionInputError(action.elementId, { source, targetAlbum, newTargetAlbumName });
+    if (inputError) {
+      log(inputError, 'error');
+      return;
+    }
+
     if (this.isBusy) {
       log(
         this.runInFlight
@@ -627,15 +653,44 @@ export default class Core {
     if (!apiUtils.isActive()) return;
     log(`Items to process: ${params.mediaItems.length}`);
 
-    let actionId = action.elementId;
-    if (actionId === 'restoreTrash' || params.source === 'trash') actionId = 'restoreTrash';
-    if (actionId === 'unLock' || params.source === 'lockedFolder') actionId = 'unLock';
-
+    const actionId = action.elementId;
     const handler = this.actionHandlers[actionId];
-    if (handler) {
-      await handler({ ...params, apiUtils });
-    } else {
+    if (!handler) {
       log(`Unknown action: ${actionId}`, 'error');
+      return;
     }
+
+    // Before the prep step: never restore or unlock items for an action that can't run.
+    const inputError = Core.actionInputError(actionId, params);
+    if (inputError) throw new Error(inputError);
+
+    let mediaItems = params.mediaItems;
+
+    // Trash / Locked Folder items must be moved back into the library before
+    // a state-changing action can apply to them. Read-only actions skip this.
+    const prep = getPrepAction(actionId, params.source);
+    if (prep) {
+      log(`Source requires items to be ${prep.done} before "${actionId}"`);
+      const failedBefore = apiUtils.failedItems.length;
+      const notProcessedBefore = apiUtils.notProcessedItems.length;
+
+      await this.actionHandlers[prep.actionId]({ ...params, apiUtils });
+      // Checks this run, not the shared flag: a newer run must not revive a stopped one.
+      if (!apiUtils.isActive()) return;
+
+      // Restore and unlock record their items by dedupKey. Items that weren't
+      // moved stay in the trash / locked folder; don't apply the action to them.
+      const notMoved = new Set([
+        ...apiUtils.failedItems.slice(failedBefore),
+        ...apiUtils.notProcessedItems.slice(notProcessedBefore),
+      ]);
+      if (notMoved.size > 0) {
+        mediaItems = mediaItems.filter((item) => !notMoved.has(item.dedupKey));
+        log(`${params.mediaItems.length - mediaItems.length} items were not ${prep.done} and are skipped for "${actionId}"`, 'error');
+        if (mediaItems.length === 0) return;
+      }
+    }
+
+    await handler({ ...params, mediaItems, apiUtils });
   }
 }

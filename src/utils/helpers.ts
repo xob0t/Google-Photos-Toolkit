@@ -23,3 +23,16 @@ export function isPatternValid(pattern: string): true | Error {
 export function defer<T>(fn: () => T): Promise<T> {
   return new Promise((resolve) => setTimeout(() => resolve(fn()), 0));
 }
+
+/**
+ * Like `Promise.all`, but waits for every promise to settle before rethrowing
+ * the first rejection. A task's parallel reads then never outlive the task:
+ * with `Promise.all`, one failure would end the run while sibling requests
+ * were still pending.
+ */
+export async function allOrFirstError<T>(promises: Iterable<Promise<T>>): Promise<T[]> {
+  const results = await Promise.allSettled(promises);
+  const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+  if (failed) throw failed.reason;
+  return results.map((result) => (result as PromiseFulfilledResult<T>).value);
+}

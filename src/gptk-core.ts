@@ -1,6 +1,6 @@
 import Api, { TaskStoppedError } from './api/api';
 import ApiUtils from './api/api-utils';
-import { timeToHHMMSS, isPatternValid } from './utils/helpers';
+import { timeToHHMMSS, isPatternValid, allOrFirstError } from './utils/helpers';
 import log from './ui/logic/log';
 import getFromStorage from './utils/getFromStorage';
 import * as filters from './filters';
@@ -154,7 +154,7 @@ export default class Core {
           return [];
         }
         log(`Shared Links Found: ${sharedLinks.length}`);
-        const sharedLinkItems = await Promise.all(
+        const sharedLinkItems = await allOrFirstError(
           sharedLinks.map(async (sharedLink) => {
             log('Getting shared link items');
             return await this.apiUtils.getAllMediaInSharedLink(sharedLink.linkId);
@@ -180,7 +180,7 @@ export default class Core {
             if (typeof album.isShared === 'boolean') sharedByAlbumKey.set(album.mediaKey, album.isShared);
           }
         }
-        const albumItems = await Promise.all(
+        const albumItems = await allOrFirstError(
           albumMediaKeys.map(async (albumMediaKey) => {
             log('Getting album items');
             const { title: albumTitle, items } = await this.apiUtils.getAllMediaInAlbumWithContext(albumMediaKey);
@@ -302,7 +302,7 @@ export default class Core {
   async excludeAlbumItems(mediaItems: MediaItem[], filter: Filter): Promise<MediaItem[]> {
     const albumMediaKeys = Array.isArray(filter.albumsExclude) ? filter.albumsExclude : [filter.albumsExclude ?? ''];
 
-    const excludedItemArrays = await Promise.all(
+    const excludedItemArrays = await allOrFirstError(
       albumMediaKeys.map(async (albumMediaKey) => {
         log('Getting album items to exclude');
         return await this.apiUtils.getAllMediaInAlbum(albumMediaKey);
@@ -318,7 +318,7 @@ export default class Core {
     log('Getting shared links items to exclude');
     const sharedLinks = await this.apiUtils.getAllSharedLinks();
 
-    const excludedItemArrays = await Promise.all(
+    const excludedItemArrays = await allOrFirstError(
       sharedLinks.map(async (sharedLink) => {
         return await this.apiUtils.getAllMediaInSharedLink(sharedLink.linkId);
       })

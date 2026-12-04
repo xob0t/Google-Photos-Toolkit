@@ -1,5 +1,5 @@
 import log from './ui/logic/log';
-import { defer } from './utils/helpers';
+import { defer, allOrFirstError } from './utils/helpers';
 import type { MediaItem, Filter } from './types';
 import type Core from './gptk-core';
 
@@ -229,7 +229,7 @@ async function processBatch<T, R>(
     if (!core.isProcessRunning) return results;
 
     const batch = items.slice(i, i + batchSize);
-    const batchResults = await Promise.all(
+    const batchResults = await allOrFirstError(
       batch.map((item) => {
         if (!core.isProcessRunning) return Promise.resolve(null);
         return processFn(item);

@@ -679,6 +679,27 @@ describe('Core.actionWithFilter', () => {
     await runB;
   });
 
+  it('stays busy until every parallel album read has settled, even after one fails', async () => {
+    const core = new Core();
+    const slowAlbum = deferred<{ title?: string; items: MediaItem[] }>();
+    vi.spyOn(ApiUtils.prototype, 'getAllAlbums').mockResolvedValue([]);
+    vi.spyOn(ApiUtils.prototype, 'getAllMediaInAlbumWithContext').mockImplementation((albumMediaKey: string) =>
+      albumMediaKey === 'A' ? Promise.reject(new Error('page failed')) : slowAlbum.promise
+    );
+    const archive = vi.spyOn(Api.prototype, 'setArchive').mockResolvedValue(null);
+
+    const run = core.actionWithFilter(archiveAction, { albumsInclude: ['A', 'B'] }, 'albums', undefined, undefined, settings);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // Album A failed, but B is still pending: the run must not be released yet.
+    expect(core.isBusy).toBe(true);
+
+    slowAlbum.resolve({ items: [makeItem('b1')] });
+    await run;
+    expect(core.isBusy).toBe(false);
+    expect(archive).not.toHaveBeenCalled();
+    expect(loggedMessages().some((m) => m.includes('page failed'))).toBe(true);
+  });
+
   it('logs "Task completed" when every item was applied', async () => {
     const core = new Core();
     vi.spyOn(core, 'getAndFilterMedia').mockResolvedValue(['a', 'b'].map(makeItem));

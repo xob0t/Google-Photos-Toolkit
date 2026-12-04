@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { timeToHHMMSS, isPatternValid, defer } from '../src/utils/helpers';
+import { timeToHHMMSS, isPatternValid, defer, allOrFirstError } from '../src/utils/helpers';
 
 describe('timeToHHMMSS', () => {
   it('formats zero milliseconds', () => {
@@ -66,5 +66,34 @@ describe('defer', () => {
   it('resolves with void for no-return functions', async () => {
     const result = await defer(() => {});
     expect(result).toBeUndefined();
+  });
+});
+
+describe('allOrFirstError', () => {
+  it('returns all values in order', async () => {
+    expect(await allOrFirstError([Promise.resolve(1), Promise.resolve(2)])).toEqual([1, 2]);
+  });
+
+  it('waits for every promise to settle before rethrowing the first error', async () => {
+    let releaseSlow!: () => void;
+    let slowSettled = false;
+    const slow = new Promise<number>((resolve) => {
+      releaseSlow = () => resolve(2);
+    }).finally(() => {
+      slowSettled = true;
+    });
+    const failure = new Error('page failed');
+    let settled = false;
+    const all = allOrFirstError([Promise.reject(failure), slow]).catch((e: unknown) => {
+      settled = true;
+      return e;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(settled).toBe(false); // Promise.all would already have rejected here
+
+    releaseSlow();
+    expect(await all).toBe(failure);
+    expect(slowSettled).toBe(true);
   });
 });

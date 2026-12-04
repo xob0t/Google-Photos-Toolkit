@@ -381,8 +381,10 @@ export async function groupSimilarImages(
 ): Promise<HashedMediaItem[][]> {
   const count = imageHashes.length;
   const bits = hashSize * hashSize;
+  if (!core.isProcessRunning) return [];
 
   // Pack every hash into 32-bit words once, so comparisons never touch BigInt.
+  // Large inputs take a while (45k × 32 words at hashSize 32), so keep yielding and honor Stop.
   let wordsPerHash = Math.max(1, Math.ceil(bits / 32));
   let spanBits = bits; // Bits in which hashes can differ; every hash is zero above this.
   for (const { hash } of imageHashes) {
@@ -393,7 +395,13 @@ export async function groupSimilarImages(
     }
   }
   const words = new Uint32Array(count * wordsPerHash);
+  let packYield = performance.now();
   for (let i = 0; i < count; i++) {
+    if ((i & 255) === 0 && i > 0 && performance.now() - packYield >= YIELD_INTERVAL_MS) {
+      await defer(() => {});
+      if (!core.isProcessRunning) return [];
+      packYield = performance.now();
+    }
     let hash = imageHashes[i].hash;
     for (let w = 0; w < wordsPerHash; w++) {
       words[i * wordsPerHash + w] = Number(hash & 0xffffffffn);

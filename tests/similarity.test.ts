@@ -219,6 +219,22 @@ describe('groupSimilarImages', () => {
     }
   });
 
+  it('keeps the float boundary in a partial final word (hashSize 9)', async () => {
+    // 81 bits: words 0-1 are full, word 2 holds bits 64-80. At threshold 1 - 3/81 a distance of 3
+    // is similar, but Math.floor((1 - threshold) * 81) rounds the cutoff down to 2.
+    const threshold = 1 - 3 / 81;
+    expect(Math.floor((1 - threshold) * 81)).toBe(2);
+    const item = (key: string, hash: bigint): HashedMediaItem => ({ ...makeItem({ mediaKey: key }), hash });
+    const leader = item('leader', 0n);
+    const threeBits = item('three', (1n << 78n) | (1n << 79n) | (1n << 80n));
+    const fourBits = item('four', (1n << 77n) | (1n << 78n) | (1n << 79n) | (1n << 80n));
+    const items = [leader, threeBits, fourBits];
+
+    const expected = keys(referenceGroupSimilarImages(items, threshold, 9));
+    expect(expected).toEqual([['leader', 'three']]);
+    expect(keys(await groupSimilarImages(items, threshold, 9, runningCore()))).toEqual(expected);
+  });
+
   it('handles empty input', async () => {
     expect(await groupSimilarImages([], 0.9, 8, runningCore())).toEqual([]);
   });

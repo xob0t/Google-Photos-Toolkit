@@ -557,13 +557,21 @@ export default class Core {
 
     const runId = this.startRun();
     this.runInFlight = true;
-    document.dispatchEvent(new Event('change'));
     // Kept in a local: a newer run replaces this.apiUtils, and this run's
     // writes and summary must keep using its own instance.
-    const apiUtils = new ApiUtils(this, apiSettings ?? apiSettingsDefault, runId);
+    let apiUtils: ApiUtils;
+    try {
+      apiUtils = new ApiUtils(this, apiSettings ?? apiSettingsDefault, runId);
+    } catch (error) {
+      // Never leave the busy flags set: that would lock the action bar until reload.
+      this.finishRun(runId);
+      this.runInFlight = false;
+      throw error;
+    }
     this.apiUtils = apiUtils;
 
     try {
+      document.dispatchEvent(new Event('change'));
       const startTime = new Date();
       const mediaItems = await this.getAndFilterMedia(filter, source);
 

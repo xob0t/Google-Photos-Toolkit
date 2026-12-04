@@ -358,7 +358,15 @@
         font-size: 11px;
         font-weight: 700;
         line-height: 1;
+        /* Parent labels set letter-spacing, which adds a trailing gap after the digit. */
+        letter-spacing: 0;
         flex-shrink: 0;
+
+        /* Center the digit's visible height, not the font's ascent/descent box
+           (Segoe UI's tall ascent pushes digits ~1px low otherwise). */
+        > span {
+            text-box: trim-both cap alphabetic;
+        }
     }
 
     .step-arrow {

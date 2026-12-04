@@ -26,11 +26,14 @@ export function descriptionFilter(mediaItems: MediaItem[], filter: Filter): Medi
 export function sizeFilter(mediaItems: MediaItem[], filter: Filter): MediaItem[] {
   log('Filtering by size');
   let result = mediaItems;
-  if (parseInt(filter.higherBoundarySize ?? '0') > 0) {
-    result = result.filter((item) => (item.size ?? 0) < parseInt(filter.higherBoundarySize ?? '0'));
+  const maxSize = parseInt(filter.higherBoundarySize ?? '0');
+  const minSize = parseInt(filter.lowerBoundarySize ?? '0');
+  // An item with no known size can't be shown to be below or above a bound, so it never passes one.
+  if (maxSize > 0) {
+    result = result.filter((item) => typeof item.size === 'number' && item.size < maxSize);
   }
-  if (parseInt(filter.lowerBoundarySize ?? '0') > 0) {
-    result = result.filter((item) => (item.size ?? 0) > parseInt(filter.lowerBoundarySize ?? '0'));
+  if (minSize > 0) {
+    result = result.filter((item) => typeof item.size === 'number' && item.size > minSize);
   }
   log(`Item count after filtering: ${result.length}`);
   return result;
@@ -43,10 +46,11 @@ export function resolutionFilter(mediaItems: MediaItem[], filter: Filter): Media
   const maxW = parseInt(filter.maxWidth ?? '0');
   const minH = parseInt(filter.minHeight ?? '0');
   const maxH = parseInt(filter.maxHeight ?? '0');
-  if (minW > 0) result = result.filter((item) => (item.resWidth ?? 0) >= minW);
-  if (maxW > 0) result = result.filter((item) => (item.resWidth ?? 0) <= maxW);
-  if (minH > 0) result = result.filter((item) => (item.resHeight ?? 0) >= minH);
-  if (maxH > 0) result = result.filter((item) => (item.resHeight ?? 0) <= maxH);
+  // Unknown dimensions never pass a bound (the min bounds already rejected them via `?? 0`).
+  if (minW > 0) result = result.filter((item) => typeof item.resWidth === 'number' && item.resWidth >= minW);
+  if (maxW > 0) result = result.filter((item) => typeof item.resWidth === 'number' && item.resWidth <= maxW);
+  if (minH > 0) result = result.filter((item) => typeof item.resHeight === 'number' && item.resHeight >= minH);
+  if (maxH > 0) result = result.filter((item) => typeof item.resHeight === 'number' && item.resHeight <= maxH);
   log(`Item count after filtering: ${result.length}`);
   return result;
 }
@@ -573,10 +577,23 @@ export function calculateHashSize(imageHeight: number): number {
   return Math.min(32, baseSize);
 }
 
+/**
+ * Reads the similarity settings from the filter. A threshold of 0 is a valid
+ * choice (group everything), so only a missing or non-numeric value falls
+ * back to the default. The image height must be positive.
+ */
+export function parseSimilaritySettings(filter: Filter): { similarityThreshold: number; imageHeight: number } {
+  const threshold = parseFloat(filter.similarityThreshold ?? '');
+  const height = parseFloat(filter.imageHeight ?? '');
+  return {
+    similarityThreshold: Number.isNaN(threshold) ? 0.9 : threshold,
+    imageHeight: height > 0 ? height : 100,
+  };
+}
+
 export async function filterSimilar(core: Core, mediaItems: MediaItem[], filter: Filter): Promise<MediaItem[]> {
   const maxConcurrentFetches = 50;
-  const similarityThreshold = Number(filter.similarityThreshold) || 0.9;
-  const imageHeight = Number(filter.imageHeight) || 100;
+  const { similarityThreshold, imageHeight } = parseSimilaritySettings(filter);
   const hashSize = calculateHashSize(imageHeight);
 
   // Expired or missing thumbs cause HTTP 400 errors that abort the similarity run.

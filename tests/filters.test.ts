@@ -5,6 +5,8 @@ import {
   sizeFilter,
   qualityFilter,
   spaceFilter,
+  resolutionFilter,
+  parseSimilaritySettings,
   filterByDate,
   filterByMediaType,
   filterFavorite,
@@ -87,7 +89,13 @@ describe('sizeFilter', () => {
 
   it('filters items smaller than upper boundary', () => {
     const result = sizeFilter(items, makeFilter({ higherBoundarySize: '1000' }));
-    expect(result).toHaveLength(3); // 100, 500, and undefined (0 < 1000)
+    expect(result).toHaveLength(2); // 100, 500
+  });
+
+  it('drops items with unknown size from a "less than" filter', () => {
+    const result = sizeFilter(items, makeFilter({ higherBoundarySize: '1000' }));
+    // A missing size (e.g. a failed media info read) must not count as 0 bytes.
+    expect(result.find((i) => i.size === undefined)).toBeUndefined();
   });
 
   it('filters items larger than lower boundary', () => {
@@ -105,10 +113,53 @@ describe('sizeFilter', () => {
     expect(result).toHaveLength(5);
   });
 
-  it('treats undefined size as 0', () => {
+  it('drops items with unknown size from a "greater than" filter', () => {
     const result = sizeFilter(items, makeFilter({ lowerBoundarySize: '1' }));
-    // undefined (0) is NOT > 1, so excluded
     expect(result.find((i) => i.size === undefined)).toBeUndefined();
+  });
+});
+
+// ─── resolutionFilter ───────────────────────────────────────────────
+
+describe('resolutionFilter', () => {
+  const items = [
+    makeItem({ resWidth: 800, resHeight: 600 }),
+    makeItem({ resWidth: 4000, resHeight: 3000 }),
+    makeItem({ resWidth: undefined, resHeight: undefined }),
+  ];
+
+  it('drops items with unknown dimensions from a max bound', () => {
+    expect(resolutionFilter(items, makeFilter({ maxWidth: '1000' })).map((i) => i.resWidth)).toEqual([800]);
+    expect(resolutionFilter(items, makeFilter({ maxHeight: '1000' })).map((i) => i.resHeight)).toEqual([600]);
+  });
+
+  it('drops items with unknown dimensions from a min bound', () => {
+    expect(resolutionFilter(items, makeFilter({ minWidth: '1000' })).map((i) => i.resWidth)).toEqual([4000]);
+  });
+});
+
+// ─── parseSimilaritySettings ────────────────────────────────────────
+
+describe('parseSimilaritySettings', () => {
+  it('keeps a threshold of 0', () => {
+    expect(parseSimilaritySettings(makeFilter({ similarityThreshold: '0' })).similarityThreshold).toBe(0);
+  });
+
+  it('keeps a given threshold', () => {
+    expect(parseSimilaritySettings(makeFilter({ similarityThreshold: '0.75' })).similarityThreshold).toBe(0.75);
+  });
+
+  it('falls back to 0.9 when the threshold is missing or not a number', () => {
+    expect(parseSimilaritySettings(makeFilter({})).similarityThreshold).toBe(0.9);
+    expect(parseSimilaritySettings(makeFilter({ similarityThreshold: '' })).similarityThreshold).toBe(0.9);
+    expect(parseSimilaritySettings(makeFilter({ similarityThreshold: 'abc' })).similarityThreshold).toBe(0.9);
+  });
+
+  it('requires a positive image height', () => {
+    expect(parseSimilaritySettings(makeFilter({ imageHeight: '0' })).imageHeight).toBe(100);
+    expect(parseSimilaritySettings(makeFilter({ imageHeight: '-5' })).imageHeight).toBe(100);
+    expect(parseSimilaritySettings(makeFilter({})).imageHeight).toBe(100);
+    expect(parseSimilaritySettings(makeFilter({ imageHeight: '250' })).imageHeight).toBe(250);
   });
 });
 

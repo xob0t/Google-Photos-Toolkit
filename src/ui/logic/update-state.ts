@@ -138,10 +138,11 @@ export function updateUI(): void {
   const archivedOnly = filter.archived === 'true';
   const archivedExcluded = filter.archived === 'false';
 
-  if (core.isProcessRunning) {
+  if (core.isBusy) {
+    // Also while a stopped task is still unwinding: a new task can't start until it has.
     disableActionBar(true);
     const stopBtn = document.getElementById('stopProcess');
-    if (stopBtn) stopBtn.style.display = 'block';
+    if (stopBtn) stopBtn.style.display = core.isProcessRunning ? 'block' : 'none';
   } else {
     const stopBtn = document.getElementById('stopProcess');
     if (stopBtn) stopBtn.style.display = 'none';

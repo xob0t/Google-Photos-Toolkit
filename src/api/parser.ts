@@ -228,9 +228,9 @@ function itemBulkMediaInfoParse(itemData: any): BulkMediaInfo {
     timezoneOffset: itemData?.[1]?.[7],
     creationTimestamp: itemData?.[1]?.[8],
     size: itemData?.[1]?.[9],
-    takesUpSpace: itemData?.[1]?.at(-1)?.[0] === undefined ? null : itemData?.[1]?.at(-1)?.[0] === 1,
+    takesUpSpace: itemData?.[1]?.at(-1)?.[0] == null ? null : itemData?.[1]?.at(-1)?.[0] === 1,
     spaceTaken: itemData?.[1]?.at(-1)?.[1],
-    isOriginalQuality: itemData?.[1]?.at(-1)?.[2] === undefined ? null : itemData?.[1]?.at(-1)?.[2] === 2,
+    isOriginalQuality: itemData?.[1]?.at(-1)?.[2] == null ? null : itemData?.[1]?.at(-1)?.[2] === 2,
   };
 }
 
@@ -277,9 +277,9 @@ function itemInfoExtParse(itemData: any): ItemInfoExt {
     cameraInfo: itemData[0]?.[23],
     albums: itemData[0]?.[19]?.map((album: any) => albumParse(album)),
     source,
-    takesUpSpace: itemData[0]?.[30]?.[0] === undefined ? null : itemData[0]?.[30]?.[0] === 1,
+    takesUpSpace: itemData[0]?.[30]?.[0] == null ? null : itemData[0]?.[30]?.[0] === 1,
     spaceTaken: itemData[0]?.[30]?.[1],
-    isOriginalQuality: itemData[0]?.[30]?.[2] === undefined ? null : itemData[0][30][2] === 2,
+    isOriginalQuality: itemData[0]?.[30]?.[2] == null ? null : itemData[0][30][2] === 2,
     savedToYourPhotos: itemData[0]?.[12].filter((subArray: any[]) => subArray.includes(20)).length === 0,
     owner,
     geoLocation: {
@@ -311,9 +311,9 @@ function itemInfoParse(itemData: any): ItemInfo {
     downloadOriginalUrl: itemData?.[7],
     savedToYourPhotos: extObj?.[163238866]?.length > 0,
     isArchived: itemData[0]?.[13],
-    takesUpSpace: extObj?.[318563170]?.[0]?.[0] === undefined ? null : extObj?.[318563170]?.[0]?.[0] === 1,
+    takesUpSpace: extObj?.[318563170]?.[0]?.[0] == null ? null : extObj?.[318563170]?.[0]?.[0] === 1,
     spaceTaken: extObj?.[318563170]?.[0]?.[1],
-    isOriginalQuality: extObj?.[318563170]?.[0]?.[2] === undefined ? null : extObj?.[318563170]?.[0]?.[2] === 2,
+    isOriginalQuality: extObj?.[318563170]?.[0]?.[2] == null ? null : extObj?.[318563170]?.[0]?.[2] === 2,
     isFavorite: extObj?.[163238866]?.[0],
     duration: extObj?.[76647426]?.[0],
     isLivePhoto: extObj?.[146008172] ? true : false,

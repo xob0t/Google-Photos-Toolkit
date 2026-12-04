@@ -186,6 +186,16 @@ describe('Api.makeApiRequest', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it('sends nothing once the task is stopped, even on the first attempt', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const error = await new Api({ isTaskActive: () => false }).makeApiRequest('AQNOFd', []).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(TaskStoppedError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('retries HTTP 5xx and gives up with a retryable error', async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn().mockResolvedValue(textResponse('', 503));
@@ -610,28 +620,32 @@ describe('Core.actionWithFilter', () => {
     expect(calls.some(([message]) => message.startsWith('Task completed'))).toBe(false);
   });
 
-  it('keeps a stopped run stopped after a new run starts', async () => {
+  it('refuses a new run until a stopped run has unwound, and the stopped run sends nothing', async () => {
     const core = new Core();
     const readA = deferred<MediaItem[]>();
-    const readB = deferred<MediaItem[]>();
-    vi.spyOn(core, 'getAndFilterMedia').mockReturnValueOnce(readA.promise).mockReturnValueOnce(readB.promise);
+    const getMedia = vi
+      .spyOn(core, 'getAndFilterMedia')
+      .mockReturnValueOnce(readA.promise)
+      .mockResolvedValueOnce([makeItem('b1')]);
     const archive = vi.spyOn(Api.prototype, 'setArchive').mockResolvedValue(null);
 
     const runA = core.actionWithFilter(archiveAction, {}, 'library', undefined, undefined, settings);
     core.isProcessRunning = false; // Stop A while it is still reading
-    const runB = core.actionWithFilter(archiveAction, {}, 'library', undefined, undefined, settings);
-    expect(core.isProcessRunning).toBe(true);
+    expect(core.isBusy).toBe(true);
+
+    // B is refused while A is still unwinding; it doesn't take over the running flag.
+    await core.actionWithFilter(archiveAction, {}, 'library', undefined, undefined, settings);
+    expect(getMedia).toHaveBeenCalledTimes(1);
+    expect(core.isProcessRunning).toBe(false);
+    expect(loggedMessages().some((m) => m.startsWith('The previous task is still stopping'))).toBe(true);
 
     readA.resolve(['a1', 'a2'].map(makeItem));
     await runA;
-
     expect(archive).not.toHaveBeenCalled();
-    // A's finally must not clear B's flag.
-    expect(core.isProcessRunning).toBe(true);
+    expect(core.isBusy).toBe(false);
 
-    readB.resolve([makeItem('b1')]);
-    await runB;
-
+    // Once A has unwound, a new run works normally.
+    await core.actionWithFilter(archiveAction, {}, 'library', undefined, undefined, settings);
     expect(archive.mock.calls.map((call) => call[0])).toEqual([['b1']]);
     expect(core.isProcessRunning).toBe(false);
   });
@@ -657,7 +671,7 @@ describe('Core.actionWithFilter', () => {
     firstWrite.resolve(null);
     await runA;
 
-    // A's second chunk (a5) is not sent, although B has set the running flag again.
+    // A's second chunk (a5) is not sent; B was refused while A was unwinding.
     expect(archive.mock.calls.map((call) => call[0])).toEqual([['a1', 'a2', 'a3', 'a4']]);
     expect(loggedMessages().some((m) => m.startsWith('Stopped: 4 items applied, 1 not processed'))).toBe(true);
 

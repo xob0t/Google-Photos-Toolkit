@@ -28,6 +28,12 @@ export default class Core {
   private runCounter = 0;
   /** The run that owns {@link isProcessRunning}, or null when none does. */
   private activeRunId: number | null = null;
+  /**
+   * True from the start of a run until it has fully unwound, even after Stop.
+   * A new run can't start before then, so a stopped run's pending reads,
+   * filters and writes never overlap a newer run.
+   */
+  private runInFlight = false;
 
   private actionHandlers: Record<string, ActionHandler>;
 
@@ -84,6 +90,11 @@ export default class Core {
    * a request checks this, not {@link isProcessRunning}, so it can't pick up
    * the flag of a run started after it.
    */
+  /** True while a task or album refresh is running, or a stopped run is still unwinding. */
+  get isBusy(): boolean {
+    return this.processRunning || this.runInFlight;
+  }
+
   isRunActive(runId: number): boolean {
     return this.processRunning && this.activeRunId === runId;
   }
@@ -534,7 +545,18 @@ export default class Core {
       return;
     }
 
+    if (this.isBusy) {
+      log(
+        this.runInFlight
+          ? 'The previous task is still stopping (waiting for requests already sent). Try again in a moment.'
+          : 'Another task is running',
+        'error'
+      );
+      return;
+    }
+
     const runId = this.startRun();
+    this.runInFlight = true;
     document.dispatchEvent(new Event('change'));
     // Kept in a local: a newer run replaces this.apiUtils, and this run's
     // writes and summary must keep using its own instance.
@@ -587,6 +609,8 @@ export default class Core {
       }
     } finally {
       this.finishRun(runId);
+      this.runInFlight = false;
+      document.dispatchEvent(new Event('change'));
     }
   }
 

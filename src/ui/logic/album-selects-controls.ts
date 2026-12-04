@@ -75,6 +75,11 @@ function resetAlbumSelection(this: HTMLElement): void {
 }
 
 async function refreshAlbums(): Promise<void> {
+  // Never take over the running flag of a task (or one that is still stopping).
+  if (core.isBusy) {
+    log('Albums can be refreshed once the current task has finished', 'error');
+    return;
+  }
   // Temporarily set process running to prevent concurrent actions
   core.isProcessRunning = true;
   try {

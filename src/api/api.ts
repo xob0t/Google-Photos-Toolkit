@@ -144,8 +144,10 @@ export default class Api {
     let missingPayloadAttempts = 0;
 
     for (let attempt = 1; attempt <= Api.MAX_RETRIES; attempt++) {
-      if (attempt > 1 && !this.isTaskActive()) {
-        throw new TaskStoppedError(`${rpcid} was not retried because the task was stopped`);
+      // Checked before the first attempt too: a stopped run may still be
+      // awaiting a read whose result would trigger a write.
+      if (!this.isTaskActive()) {
+        throw new TaskStoppedError(`${rpcid} was not ${attempt > 1 ? 'retried' : 'sent'} because the task was stopped`);
       }
       try {
         let response: Response;

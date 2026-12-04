@@ -293,60 +293,217 @@ async function generateImageHash(hashSize: number, blob: Blob, core: Core): Prom
   });
 }
 
+/** Number of set bits in a 32-bit integer (SWAR popcount). */
+function popcount32(x: number): number {
+  x = x - ((x >>> 1) & 0x55555555);
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  x = (x + (x >>> 4)) & 0x0f0f0f0f;
+  return Math.imul(x, 0x01010101) >>> 24;
+}
+
 export function hammingDistance(hash1: bigint | null, hash2: bigint | null): number {
   if (hash1 === null || hash2 === null) return Infinity;
 
   let xor = hash1 ^ hash2;
-  let distance = 0;
+  // Hashes are non-negative; a negative XOR would never shift down to 0.
+  if (xor < 0n) throw new RangeError('hammingDistance expects non-negative hashes');
 
+  let distance = 0;
   while (xor !== 0n) {
-    distance += Number(xor & 1n);
-    xor >>= 1n;
+    distance += popcount32(Number(xor & 0xffffffffn));
+    xor >>= 32n;
   }
 
   return distance;
 }
 
+/**
+ * Largest Hamming distance that still counts as similar: the largest integer `d` in `[0, maxBits]`
+ * with `1 - d / bits >= similarityThreshold`, or -1 if there is none. It evaluates the same float
+ * expression the comparison has always used, so `similarity >= threshold` and `distance <= result`
+ * agree for every integer distance, whatever the rounding. Similarity only drops as the distance
+ * grows, so the matching distances are a prefix of `0..maxBits`.
+ */
+export function maxSimilarDistance(bits: number, similarityThreshold: number, maxBits = bits): number {
+  let distance = -1;
+  while (distance < maxBits && 1 - (distance + 1) / bits >= similarityThreshold) distance++;
+  return distance;
+}
+
+/** Reads `length` (1..32) bits starting at bit `start` of the hash stored at `words[base..]`. */
+function readBits(words: Uint32Array, base: number, start: number, length: number): number {
+  const word = start >>> 5;
+  const shift = start & 31;
+  let value = words[base + word] >>> shift;
+  if (shift + length > 32) value |= words[base + word + 1] << (32 - shift);
+  return length === 32 ? value >>> 0 : (value & ((1 << length) - 1)) >>> 0;
+}
+
+/** Bucket key for bits `[start, end)` of a hash: the bits themselves, or an FNV-1a fold when wider than 32. */
+function chunkKey(words: Uint32Array, base: number, start: number, end: number): number {
+  if (end - start <= 32) return readBits(words, base, start, end - start);
+  let key = 0x811c9dc5;
+  for (let pos = start; pos < end; pos += 32) {
+    key = Math.imul(key ^ readBits(words, base, pos, Math.min(32, end - pos)), 0x01000193) >>> 0;
+  }
+  return key;
+}
+
+/**
+ * Bucketing only pays off when chunk values are rare. For uniformly random hashes, an image's
+ * `chunks` lookups return about `chunks / 2^chunkWidth` of all group leaders (counting repeats).
+ * Buckets are used only while that is at most this fraction; beyond it the map lookups and
+ * bookkeeping cost about as much as they save, so grouping falls back to the linear scan.
+ * For 64-bit hashes this means chunks of at least 5 bits, i.e. thresholds of about 0.82 and up.
+ */
+const MAX_BUCKET_HIT_FRACTION = 0.5;
+const YIELD_INTERVAL_MS = 50;
+const PROGRESS_LOG_INTERVAL_MS = 3000;
+
 type HashedMediaItem = MediaItem & { hash: bigint };
 
-async function groupSimilarImages(
+/**
+ * Greedy leader clustering: each image, in input order, joins the earliest-created group whose
+ * first image (leader) is within `similarityThreshold`, or starts a new group. Returns the groups
+ * with more than one image.
+ *
+ * Checking every leader is O(n²) when most images are unique, so leaders are indexed by chunks of
+ * their hash. Split into `maxDistance + 1` disjoint chunks, two hashes that differ in at most
+ * `maxDistance` bits agree exactly on at least one chunk (pigeonhole), so only leaders that share
+ * a chunk with the image can match. Taking the smallest matching group index among them gives
+ * the same groups as checking every leader in order.
+ */
+export async function groupSimilarImages(
   imageHashes: HashedMediaItem[],
   similarityThreshold: number,
   hashSize = 8,
   core: Core
 ): Promise<HashedMediaItem[][]> {
+  const count = imageHashes.length;
+  const bits = hashSize * hashSize;
+  if (!core.isProcessRunning) return [];
+
+  // Pack every hash into 32-bit words once, so comparisons never touch BigInt.
+  // Large inputs take a while (45k × 32 words at hashSize 32), so keep yielding and honor Stop.
+  let wordsPerHash = Math.max(1, Math.ceil(bits / 32));
+  let spanBits = bits; // Bits in which hashes can differ; every hash is zero above this.
+  for (const { hash } of imageHashes) {
+    if (hash < 0n) throw new RangeError('groupSimilarImages expects non-negative hashes');
+    if (hash >> BigInt(spanBits) !== 0n) {
+      while (hash >> BigInt(wordsPerHash * 32) !== 0n) wordsPerHash++;
+      spanBits = wordsPerHash * 32;
+    }
+  }
+  const words = new Uint32Array(count * wordsPerHash);
+  let packYield = performance.now();
+  for (let i = 0; i < count; i++) {
+    if ((i & 255) === 0 && i > 0 && performance.now() - packYield >= YIELD_INTERVAL_MS) {
+      await defer(() => {});
+      if (!core.isProcessRunning) return [];
+      packYield = performance.now();
+    }
+    let hash = imageHashes[i].hash;
+    for (let w = 0; w < wordsPerHash; w++) {
+      words[i * wordsPerHash + w] = Number(hash & 0xffffffffn);
+      hash >>= 32n;
+    }
+  }
+
+  const maxDistance = maxSimilarDistance(bits, similarityThreshold, spanBits);
+
+  const isWithin = (a: number, b: number): boolean => {
+    const baseA = a * wordsPerHash;
+    const baseB = b * wordsPerHash;
+    let distance = 0;
+    for (let w = 0; w < wordsPerHash; w++) {
+      distance += popcount32(words[baseA + w] ^ words[baseB + w]);
+      if (distance > maxDistance) return false;
+    }
+    return true;
+  };
+
+  const chunkCount = maxDistance + 1;
+  const minChunkWidth = chunkCount > 0 ? Math.floor(spanBits / chunkCount) : 0;
+  const useBuckets = minChunkWidth >= 1 && chunkCount / 2 ** minChunkWidth <= MAX_BUCKET_HIT_FRACTION;
+  const chunkBounds: number[] = [];
+  if (useBuckets) {
+    for (let c = 0; c <= chunkCount; c++) chunkBounds.push(Math.floor((c * spanBits) / chunkCount));
+  }
+  // buckets[chunk] maps a chunk value to the indexes of groups whose leader has it, ascending.
+  const buckets = useBuckets ? Array.from({ length: chunkCount }, () => new Map<number, number[]>()) : [];
+  const imageKeys: number[] = new Array<number>(useBuckets ? chunkCount : 0);
+  // Last image that checked each group, to skip leaders found through several chunks.
+  const checkedBy = new Int32Array(useBuckets ? count : 0).fill(-1);
+
   const groups: HashedMediaItem[][] = [];
+  const leaders: number[] = [];
 
-  const batchSize = 10;
-  for (let i = 0; i < imageHashes.length; i += batchSize) {
-    const batch = imageHashes.slice(i, i + batchSize);
-    for (const image of batch) {
-      let addedToGroup = false;
+  log(`Grouping similar images: 0/${count} (${useBuckets ? `${chunkCount} hash chunks` : 'linear scan'})`);
+  let lastYield = performance.now();
+  let lastLog = lastYield;
+  const logStep = Math.max(1, Math.ceil(count / 20));
+  let nextLogAt = logStep;
 
-      for (const group of groups) {
-        if (!core.isProcessRunning) return groups;
+  for (let i = 0; i < count; i++) {
+    if ((i & 7) === 0 && i > 0) {
+      const now = performance.now();
+      if (i >= nextLogAt || now - lastLog >= PROGRESS_LOG_INTERVAL_MS) {
+        log(`Grouping similar images: ${i}/${count}`);
+        lastLog = now;
+        while (nextLogAt <= i) nextLogAt += logStep;
+      }
+      if (now - lastYield >= YIELD_INTERVAL_MS) {
+        await defer(() => {});
+        lastYield = performance.now();
+      }
+    }
+    if (!core.isProcessRunning) return groups;
 
-        const groupHash = group[0].hash;
-        const distance = hammingDistance(image.hash, groupHash);
-
-        const maxPossibleDistance = hashSize * hashSize;
-        const similarity = 1 - distance / maxPossibleDistance;
-
-        if (similarity >= similarityThreshold) {
-          group.push(image);
-          addedToGroup = true;
+    let match = -1;
+    if (useBuckets) {
+      const base = i * wordsPerHash;
+      for (let c = 0; c < chunkCount; c++) {
+        const key = chunkKey(words, base, chunkBounds[c], chunkBounds[c + 1]);
+        imageKeys[c] = key;
+        const candidates = buckets[c].get(key);
+        if (!candidates) continue;
+        for (const group of candidates) {
+          // Candidates are ascending, so nothing further in this list can beat the current match.
+          if (match !== -1 && group >= match) break;
+          if (checkedBy[group] === i) continue;
+          checkedBy[group] = i;
+          if (isWithin(i, leaders[group])) {
+            match = group;
+            break;
+          }
+        }
+      }
+    } else if (chunkCount > 0) {
+      for (let group = 0; group < leaders.length; group++) {
+        if (isWithin(i, leaders[group])) {
+          match = group;
           break;
         }
       }
-
-      if (!addedToGroup) {
-        groups.push([image]);
-      }
     }
 
-    await defer(() => {});
+    if (match !== -1) {
+      groups[match].push(imageHashes[i]);
+      continue;
+    }
+
+    const group = groups.length;
+    groups.push([imageHashes[i]]);
+    leaders.push(i);
+    for (let c = 0; c < imageKeys.length; c++) {
+      const bucket = buckets[c];
+      const list = bucket.get(imageKeys[c]);
+      if (list) list.push(group);
+      else bucket.set(imageKeys[c], [group]);
+    }
   }
 
+  log(`Grouping similar images: ${count}/${count}`);
   return groups.filter((group) => group.length > 1);
 }
 

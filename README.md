@@ -63,6 +63,33 @@ do {
 console.log('DONE');
 ```
 
+### Use with AI agents (MCP)
+
+GPTK exposes `window.gptkApi`, `window.gptkApiUtils`, and `window.gptkCore` on `photos.google.com`, so any MCP-capable agent (Claude, Codex, Cursor, Gemini CLI, etc.) can interact with your Google Photos library through a universal browser MCP server using your existing browser session.
+
+#### Setup (Chrome DevTools MCP)
+
+1. Install GPTK and open [Google Photos](https://photos.google.com) in Chrome (144+) or a Chromium-based browser.
+2. Open `chrome://inspect/#remote-debugging` and enable remote debugging for the browser instance.
+3. Add [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) to your MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "chrome-devtools": {
+      "command": "npx",
+      "args": ["-y", "chrome-devtools-mcp@latest", "--autoConnect"]
+    }
+  }
+}
+```
+
+> Using a Chromium-based browser other than Google Chrome (e.g., Brave, Edge, Vivaldi, Helium)? Also pass `"--userDataDir=<path to your browser's User Data directory>"` in `args` so `--autoConnect` finds its `DevToolsActivePort` file.  
+> [Playwright MCP](https://github.com/microsoft/playwright-mcp) (`@playwright/mcp`, via `--cdp-endpoint` or its browser extension) works as a drop-in alternative.  
+> Browser MCP servers can access other open tabs in the same profile — use a separate browser profile if you want to isolate Google Photos.
+
+1. Approve the browser's connection prompt when the agent connects.
+
 ## Contributions welcome
 
 If you want to learn more about how GP's api works, read [https://kovatch.medium.com/deciphering-google-batchexecute-74991e4e446c](https://kovatch.medium.com/deciphering-google-batchexecute-74991e4e446c)  

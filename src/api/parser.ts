@@ -402,6 +402,8 @@ const parserRegistry: Record<string, (data: any) => ParserResult> = {
 };
 
 export default function parser(data: any, rpcid: string): ParserResult {
+  // An empty album list is a valid page, distinct from a missing response.
+  if (rpcid === 'Z5xsfc' && Array.isArray(data) && data.length === 0) return { items: [] };
   if (!data?.length) return null;
 
   const parserFn = parserRegistry[rpcid];

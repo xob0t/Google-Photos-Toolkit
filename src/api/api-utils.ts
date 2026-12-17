@@ -1,4 +1,5 @@
 import Api, { isApiRejection, TaskStoppedError } from './api';
+import { getNextPageId } from './pagination';
 import log from '../ui/logic/log';
 import splitArrayIntoChunks from '../utils/splitArrayIntoChunks';
 import { apiSettingsDefault } from './api-utils-default-presets';
@@ -39,17 +40,6 @@ interface ChunkOutcome<T> {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-/**
- * An empty response to the first page means the list is empty. An empty
- * response to a later page (no page at all, or a page with no items) means a
- * page we were promised is missing, so the list would be incomplete.
- */
-function assertContinuationPage(page: { items?: unknown[] } | null | undefined, requestedPageId: string | null | undefined): void {
-  if (requestedPageId && !page?.items?.length) {
-    throw new Error('A page came back empty in the middle of the list');
-  }
 }
 
 /**
@@ -365,18 +355,27 @@ export default class ApiUtils {
     apiMethod: (...args: any[]) => Promise<PaginatedPage<T>>,
     ...args: any[]
   ): Promise<T[]> {
+    return this.readPages(apiMethod, args);
+  }
+
+  private async readPages<T>(
+    apiMethod: (...args: any[]) => Promise<PaginatedPage<T>>,
+    args: any[],
+    { allowEmptyLastPage = false } = {}
+  ): Promise<T[]> {
     const items: T[] = [];
+    const seen = new Set<string>();
     let nextPageId: string | undefined;
     do {
       if (!this.isActive()) return items;
       try {
         const page = await apiMethod.call(this.api, ...args, nextPageId);
-        assertContinuationPage(page, nextPageId);
+        if (allowEmptyLastPage && page && !page.nextPageId && !page.items?.length) break;
+        nextPageId = getNextPageId(page, nextPageId, seen);
         if (page?.items && page.items.length > 0) {
           log(`Found ${page.items.length} items`);
           items.push(...page.items);
         }
-        nextPageId = page?.nextPageId;
       } catch (error) {
         log(`Error fetching page from ${methodName(apiMethod)}: ${errorMessage(error)}`, 'error');
         throw error;
@@ -386,7 +385,9 @@ export default class ApiUtils {
   }
 
   async getAllAlbums(): Promise<Album[]> {
-    return await this.getAllItems<Album>(this.api.getAlbums.bind(this.api));
+    // The album directory can end with an empty page. Keep stricter checks
+    // for media lists used to decide which items to exclude from an action.
+    return this.readPages<Album>(this.api.getAlbums.bind(this.api), [], { allowEmptyLastPage: true });
   }
 
   async getAllSharedLinks(): Promise<SharedLink[]> {
@@ -404,18 +405,18 @@ export default class ApiUtils {
   async getAllMediaInAlbumWithContext(albumMediaKey: string): Promise<{ title?: string; items: MediaItem[] }> {
     const items: MediaItem[] = [];
     let title: string | undefined;
+    const seen = new Set<string>();
     let nextPageId: string | null = null;
     do {
       if (!this.isActive()) return { title, items };
       try {
         const page = await this.api.getAlbumPage(albumMediaKey, nextPageId);
-        assertContinuationPage(page, nextPageId);
+        nextPageId = getNextPageId(page, nextPageId, seen) ?? null;
         title ??= page?.title;
         if (page?.items && page.items.length > 0) {
           log(`Found ${page.items.length} items`);
           items.push(...page.items);
         }
-        nextPageId = page?.nextPageId ?? null;
       } catch (error) {
         log(`Error fetching album page: ${errorMessage(error)}`, 'error');
         throw error;

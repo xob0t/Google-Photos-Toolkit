@@ -1,5 +1,6 @@
 import Api, { TaskStoppedError } from './api/api';
 import ApiUtils from './api/api-utils';
+import { getNextPageId } from './api/pagination';
 import { timeToHHMMSS, isPatternValid, allOrFirstError } from './utils/helpers';
 import log from './ui/logic/log';
 import getFromStorage from './utils/getFromStorage';
@@ -360,19 +361,6 @@ export default class Core {
     return extendedMediaItems;
   }
 
-  /**
-   * Called when a library page comes back empty (no page, or no items). With no page token, the
-   * request was for the first page or for items older than a timestamp, so
-   * an empty answer means there is nothing (older) to read. With a page
-   * token, Google promised more items; reporting what we have as the whole
-   * library would let the action run on part of it, so abort instead.
-   */
-  private static assertNotMidListGap(order: string, requestedPageId: string | null): void {
-    if (requestedPageId) {
-      throw new Error(`Library read by ${order} failed: a page came back empty in the middle of the library`);
-    }
-  }
-
   async getLibraryItemsByTakenDate(filter: Filter): Promise<MediaItem[]> {
     let source: string | undefined;
     if (filter.archived === 'true') {
@@ -390,18 +378,22 @@ export default class Core {
     const mediaItems: MediaItem[] = [];
 
     let nextPageId: string | null = null;
+    const seen = new Set<string>();
+    const readPage = async (timestamp: number | null): Promise<LibraryTimelinePage> => {
+      const page = await this.api.getItemsByTakenDate(timestamp, source ?? null, nextPageId);
+      nextPageId = getNextPageId(page, nextPageId, seen) ?? null;
+      return page;
+    };
 
     if ((Number.isInteger(lowerBoundaryDate) || Number.isInteger(higherBoundaryDate)) && filter.intervalType === 'include') {
       let nextPageTimestamp: number | null = higherBoundaryDate !== Infinity ? higherBoundaryDate : null;
       do {
         if (!this.isProcessRunning) return mediaItems;
-        const requestedPageId: string | null = nextPageId;
-        const mediaPage: LibraryTimelinePage = await this.api.getItemsByTakenDate(nextPageTimestamp, source ?? null, requestedPageId);
-        nextPageId = mediaPage?.nextPageId ?? null;
-        // `continue` here re-requested the same page forever. An empty page
-        // answering a timestamp-only request is the end of the timeline.
+        const mediaPage = await readPage(nextPageTimestamp);
         if (!mediaPage?.items?.length) {
-          Core.assertNotMidListGap('taken date', requestedPageId);
+          // Keep the timestamp while advancing by token. Without a token,
+          // repeating a timestamp-only request would loop forever.
+          if (nextPageId) continue;
           break;
         }
         nextPageTimestamp = mediaPage.lastItemTimestamp - 1;
@@ -414,15 +406,8 @@ export default class Core {
       let nextPageTimestamp: number | null = null;
       do {
         if (!this.isProcessRunning) return mediaItems;
-        const requestedPageId: string | null = nextPageId;
-        const mediaPage: LibraryTimelinePage = await this.api.getItemsByTakenDate(nextPageTimestamp, source ?? null, requestedPageId);
-        nextPageId = mediaPage?.nextPageId ?? null;
-        // `continue` here re-requested the same page forever. An empty page
-        // answering a timestamp-only request is the end of the timeline.
-        if (!mediaPage?.items?.length) {
-          Core.assertNotMidListGap('taken date', requestedPageId);
-          break;
-        }
+        const mediaPage = await readPage(nextPageTimestamp);
+        if (!mediaPage?.items?.length) continue;
         nextPageTimestamp = mediaPage.lastItemTimestamp - 1;
         mediaPage.items = mediaPage.items.filter((item) => item.timestamp < lowerBoundaryDate || item.timestamp > higherBoundaryDate);
 
@@ -441,15 +426,8 @@ export default class Core {
       let nextPageTimestamp: number | null = null;
       do {
         if (!this.isProcessRunning) return mediaItems;
-        const requestedPageId: string | null = nextPageId;
-        const mediaPage: LibraryTimelinePage = await this.api.getItemsByTakenDate(nextPageTimestamp, source ?? null, requestedPageId);
-        nextPageId = mediaPage?.nextPageId ?? null;
-        // `continue` here re-requested the same page forever. An empty page
-        // answering a timestamp-only request is the end of the timeline.
-        if (!mediaPage?.items?.length) {
-          Core.assertNotMidListGap('taken date', requestedPageId);
-          break;
-        }
+        const mediaPage = await readPage(nextPageTimestamp);
+        if (!mediaPage?.items?.length) continue;
         nextPageTimestamp = mediaPage.lastItemTimestamp - 1;
         log(`Found ${mediaPage.items.length} items`);
         mediaItems.push(...mediaPage.items);
@@ -469,19 +447,14 @@ export default class Core {
     const mediaItems: MediaItem[] = [];
 
     let nextPageId: string | null = null;
+    const seen = new Set<string>();
     let skipTheRest = false;
 
     do {
       if (!this.isProcessRunning) return mediaItems;
-      const requestedPageId = nextPageId;
-      const mediaPage = await this.api.getItemsByUploadedDate(requestedPageId);
-      nextPageId = mediaPage?.nextPageId ?? null;
-      // Checked on the raw page, before the date filter below can empty it.
-      if (!mediaPage?.items?.length) {
-        Core.assertNotMidListGap('upload date', requestedPageId);
-        if (!mediaPage) break;
-        continue;
-      }
+      const mediaPage = await this.api.getItemsByUploadedDate(nextPageId);
+      nextPageId = getNextPageId(mediaPage, nextPageId, seen) ?? null;
+      if (!mediaPage?.items?.length) continue;
       const lastTimeStamp = mediaPage.items[mediaPage.items.length - 1].creationTimestamp;
       let filteredPageItems = mediaPage.items;
       if (filter.intervalType === 'include') {

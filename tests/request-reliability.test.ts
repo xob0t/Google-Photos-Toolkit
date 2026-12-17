@@ -240,6 +240,69 @@ describe('Api.createAlbum', () => {
 // ─── ApiUtils.getAllItems ───────────────────────────────────────────
 
 describe('ApiUtils.getAllItems', () => {
+  it('refreshes albums across empty pages with missing or empty item lists (#160)', async () => {
+    const utils = makeUtils();
+    const request = vi.spyOn(utils.api, 'makeApiRequest')
+      .mockResolvedValueOnce([[['a']], 'p2'])
+      .mockResolvedValueOnce([null, 'p3'])
+      .mockResolvedValueOnce([[], 'p4'])
+      .mockResolvedValueOnce([[['b']]]);
+
+    const albums = await utils.getAllAlbums();
+
+    expect(albums.map((album) => album.mediaKey)).toEqual(['a', 'b']);
+    expect(request.mock.calls.map(([, data]) => (data as unknown[])[0])).toEqual([null, 'p2', 'p3', 'p4']);
+  });
+
+  it.each([
+    { payload: [[]] },
+    { payload: [null, null] },
+    { payload: [] },
+  ])('finishes an album refresh on an empty final page ($payload)', async ({ payload }) => {
+    const utils = makeUtils();
+    const request = vi.spyOn(utils.api, 'makeApiRequest')
+      .mockResolvedValueOnce([[['a']], 'p2'])
+      .mockResolvedValueOnce(payload);
+
+    const albums = await utils.getAllAlbums();
+
+    expect(albums.map((album) => album.mediaKey)).toEqual(['a']);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('still rejects a missing album response', async () => {
+    const utils = makeUtils();
+    vi.spyOn(utils.api, 'makeApiRequest')
+      .mockResolvedValueOnce([[['a']], 'p2'])
+      .mockResolvedValueOnce(null);
+
+    await expect(utils.getAllAlbums()).rejects.toThrow('came back empty');
+  });
+
+  it('aborts when an empty page points back to an earlier page', async () => {
+    const utils = makeUtils();
+    const get = vi.spyOn(utils.api, 'getAlbums')
+      .mockResolvedValueOnce({ nextPageId: 'p2' })
+      .mockResolvedValueOnce({ items: [], nextPageId: 'p3' })
+      .mockResolvedValueOnce({ items: [], nextPageId: 'p2' })
+      .mockRejectedValue(new Error('unexpected extra request'));
+
+    await expect(utils.getAllAlbums()).rejects.toThrow('repeated page token');
+    expect(get).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the album title when skipping an empty page', async () => {
+    const utils = makeUtils();
+    vi.spyOn(utils.api, 'getAlbumPage')
+      .mockResolvedValueOnce({ title: 'Trip', items: [makeItem('a')], nextPageId: 'p2' })
+      .mockResolvedValueOnce({ items: [], nextPageId: 'p3' })
+      .mockResolvedValueOnce({ items: [makeItem('b')] });
+
+    await expect(utils.getAllMediaInAlbumWithContext('ALB')).resolves.toEqual({
+      title: 'Trip', items: [makeItem('a'), makeItem('b')],
+    });
+  });
+
   it('rethrows when a page fails instead of returning a partial list', async () => {
     const utils = makeUtils();
     vi.spyOn(utils.api, 'getAlbumPage')
@@ -480,6 +543,24 @@ function runningCore(): Core {
 }
 
 describe('Core.getLibraryItemsByTakenDate', () => {
+  it.each([
+    ['all items', {}],
+    ['include', { intervalType: 'include', lowerBoundaryDate: '1970-01-01' }],
+    ['exclude', { intervalType: 'exclude', higherBoundaryDate: '1970-01-01' }],
+  ] as const)('skips empty pages without losing the timestamp cursor (%s)', async (_name, filter) => {
+    const core = runningCore();
+    const get = vi.spyOn(core.api, 'getItemsByTakenDate')
+      .mockResolvedValueOnce(timelinePage(['a'], 5000, 'p2'))
+      .mockResolvedValueOnce(timelinePage([], NaN, 'p3'))
+      .mockResolvedValueOnce(timelinePage(['b'], 3000))
+      .mockResolvedValue(timelinePage([], NaN));
+
+    const items = await core.getLibraryItemsByTakenDate({ ...filter });
+
+    expect(items.map((item) => item.mediaKey)).toEqual(['a', 'b']);
+    expect(get).toHaveBeenNthCalledWith(3, 4999, null, 'p3');
+  });
+
   it('stops at an empty page in the "include" loop instead of re-requesting it forever', async () => {
     const core = runningCore();
     const pages = [timelinePage(['a'], 5000)];
@@ -544,6 +625,19 @@ describe('Core.getLibraryItemsByTakenDate', () => {
 });
 
 describe('Core.getLibraryItemsByUploadDate', () => {
+  it('skips empty pages with a next token', async () => {
+    const core = runningCore();
+    const get = vi.spyOn(core.api, 'getItemsByUploadedDate')
+      .mockResolvedValueOnce({ items: [makeItem('a')], nextPageId: 'p2' })
+      .mockResolvedValueOnce({ nextPageId: 'p3' })
+      .mockResolvedValueOnce({ items: [makeItem('b')] });
+
+    const items = await core.getLibraryItemsByUploadDate({ dateType: 'uploaded' });
+
+    expect(items.map((item) => item.mediaKey)).toEqual(['a', 'b']);
+    expect(get).toHaveBeenNthCalledWith(3, 'p3');
+  });
+
   it('throws when a later page comes back empty instead of returning part of the library', async () => {
     const core = runningCore();
     const get = vi
